@@ -1,9 +1,8 @@
-import { nestedCountersInstance, Shardus, ShardusTypes } from '@shardus/core'
-import * as crypto from '@shardus/crypto-utils'
+import { nestedCountersInstance, Shardus, ShardusTypes } from '@shardeum-foundation/core'
+import * as crypto from '@shardeum-foundation/lib-crypto-utils'
 import { Address, bigIntToHex } from '@ethereumjs/util'
 import { networkAccount } from '../shardeum/shardeumConstants'
 import { createInternalTxReceipt, getApplyTXState, logFlags, shardeumGetTime } from '../index'
-import { hashSignedObj } from '../setup/helpers'
 import { toShardusAddress } from '../shardeum/evmAddress'
 import { ShardeumFlags } from '../shardeum/shardeumFlags'
 import {
@@ -20,27 +19,51 @@ import {
 import * as WrappedEVMAccountFunctions from '../shardeum/wrappedEVMAccountFunctions'
 import * as AccountsStorage from '../storage/accountStorage'
 import { scaleByStabilityFactor, sleep, _base16BNParser, _readableSHM, generateTxId } from '../utils'
-import { retry } from '../utils/retry'
 
 export async function injectClaimRewardTx(
   shardus,
-  eventData: ShardusTypes.ShardusEvent,
-  nodeAccount: NodeAccount2
+  eventData: ShardusTypes.ShardusEvent | any
 ): Promise<{
   success: boolean
   reason: string
   status: number
 }> {
+  let wrappedData: ShardusTypes.WrappedData = await shardus.getLocalOrRemoteAccount(eventData.publicKey)
+
+  if (wrappedData == null || wrappedData.data == null) {
+    //try one more time
+    wrappedData = await shardus.getLocalOrRemoteAccount(eventData.publicKey)
+    if (wrappedData == null || wrappedData.data == null) {
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`injectClaimRewardTx failed cant find : ${eventData.publicKey}`)
+      /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `injectClaimRewardTx failed cant find node`)
+      return
+    }
+  }
+  const nodeAccount = wrappedData.data as NodeAccount2
+  // check if the rewardStartTime is negative
+  if (nodeAccount.rewardStartTime < 0) {
+    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`injectClaimRewardTx failed rewardStartTime < 0`)
+    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `injectClaimRewardTx failed rewardStartTime < 0`)
+    return
+  }
+  // check if nodeAccount.rewardEndTime is already set to eventData.time
+  if (nodeAccount.rewardEndTime >= eventData.additionalData.txData.endTime) {
+    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`injectClaimRewardTx failed rewardEndTime already set : ${eventData.publicKey}`, nodeAccount)
+    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `injectClaimRewardTx failed rewardEndTime already set`)
+    return
+  }
+
   let tx = {
     nominee: eventData.publicKey,
     nominator: nodeAccount.nominator,
     timestamp: shardeumGetTime(),
     deactivatedNodeId: eventData.nodeId,
-    nodeDeactivatedTime: eventData.time,
+    nodeDeactivatedTime: eventData.additionalData.txData.endTime,
     cycle: eventData.cycleNumber,
     isInternalTx: true,
     internalTXType: InternalTXType.ClaimReward,
-  }
+    txData: eventData.additionalData.txData,
+  } as ClaimRewardTX
 
   if (ShardeumFlags.txHashingFix) {
     // to make sure that differnt nodes all submit an equivalent tx that is counted as the same tx,
@@ -67,85 +90,6 @@ export async function injectClaimRewardTx(
   return injectResult
 }
 
-export async function injectClaimRewardTxWithRetry(
-  shardus,
-  eventData: ShardusTypes.ShardusEvent
-): Promise<unknown> {
-  let wrappedData: ShardusTypes.WrappedData = await shardus.getLocalOrRemoteAccount(eventData.publicKey)
-
-  if (wrappedData == null || wrappedData.data == null) {
-    //try one more time
-    wrappedData = await shardus.getLocalOrRemoteAccount(eventData.publicKey)
-    if (wrappedData == null || wrappedData.data == null) {
-      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`injectClaimRewardTx failed cant find : ${eventData.publicKey}`)
-      /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `injectClaimRewardTx failed cant find node`)
-      return
-    }
-  }
-  const nodeAccount = wrappedData.data as NodeAccount2
-  // check if the rewardStartTime is non-zero
-  if (nodeAccount.rewardStartTime <= 0) {
-    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`injectClaimRewardTx failed rewardStartTime <= 0`)
-    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `injectClaimRewardTx failed rewardStartTime <= 0`)
-    return
-  }
-  // check if nodeAccount.rewardEndTime is already set to eventData.time
-  if (nodeAccount.rewardEndTime >= eventData.time) {
-    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`injectClaimRewardTx failed rewardEndTime already set : ${eventData.publicKey}`, nodeAccount)
-    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `injectClaimRewardTx failed rewardEndTime already set`)
-    return
-  }
-
-  let rewardEndTimeBeforeInjection = nodeAccount.rewardEndTime
-  if (!rewardEndTimeBeforeInjection) {
-    rewardEndTimeBeforeInjection = 0
-  }
-
-  const retryFunc = async (): Promise<unknown> => {
-    return await injectClaimRewardTx(shardus, eventData, nodeAccount)
-  }
-
-  const shouldRetryFunc = async (result): Promise<boolean> => {
-    if (result == null) {
-      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`injectClaimRewardTxWithRetry failed response was null`)
-      /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `injectClaimRewardTxWithRetry failed response was null`)
-      return true
-    }
-    if (result.status === 400) {
-      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`injectClaimRewardTxWithRetry 400 error: ${result.reason}`)
-      /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `injectClaimRewardTxWithRetry 400 error: ${result.reason}`)
-      //note we want to go ahead and not retry, because 400 == bad request
-      return false
-    }
-
-    if (result.success) {
-      const nodeAccount = await shardus.getLocalOrRemoteAccount(eventData.publicKey)
-      if (!nodeAccount) {
-        return true
-      }
-      const data = nodeAccount.data
-      // Reward end time is updated do not retry
-      if (data.rewardEndTime > rewardEndTimeBeforeInjection) {// tx is applied already
-        return false
-      }
-      return true
-    }
-    return true
-  }
-
-  const res = await retry(
-    retryFunc,
-    shouldRetryFunc,
-    ShardeumFlags.ClaimRewardRetryCount,
-    ShardeumFlags.FailedTxLinearBackOffConstantInSecs
-  )
-  if (!res) {
-    /* prettier-ignore */ nestedCountersInstance.countRareEvent('linear-back-off-retry', 'fail: retries exhausted without success in injectClaimRewardTxWithRetry')
-    return null
-  }
-  return res
-}
-
 export function validateClaimRewardTx(tx: ClaimRewardTX, shardus: Shardus): { isValid: boolean; reason: string } {
   if (!tx.nominee || tx.nominee === '' || tx.nominee.length !== 64) {
     /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardTx fail tx.nominee address invalid`)
@@ -158,16 +102,16 @@ export function validateClaimRewardTx(tx: ClaimRewardTX, shardus: Shardus): { is
     return { isValid: false, reason: 'Invalid deactivatedNodeId' }
   }
   if (tx.nodeDeactivatedTime <= 0) {
-    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardTx fail tx.nodeDeactivatedTime <= 0`)
-    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardTx fail tx.nodeDeactivatedTime <= 0', tx)
-    return { isValid: false, reason: 'nodeDeactivatedTime must be > 0' }
+    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardTx fail tx.duration <= 0`)
+    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardTx fail tx.duration <= 0', tx)
+    return { isValid: false, reason: 'duration must be > 0' }
   }
   if (tx.timestamp <= 0) {
     /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardTx fail tx.timestamp`)
     /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardTx fail tx.timestamp', tx)
     return { isValid: false, reason: 'Duration in tx must be > 0' }
   }
-  if(shardus.getNode(tx.deactivatedNodeId)){
+  if (shardus.getNode(tx.deactivatedNodeId)) {
     /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardTx fail node still active`)
     /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardTx fail node still active', tx)
     return { isValid: false, reason: 'Node is still active' }
@@ -183,6 +127,50 @@ export function validateClaimRewardTx(tx: ClaimRewardTX, shardus: Shardus): { is
     /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardTx fail Invalid signature exception', tx)
     return { isValid: false, reason: 'Invalid signature for ClaimReward tx' }
   }
+
+  // only allow claim reward txs for nodes that are in the serviceQueue
+  if (!shardus.serviceQueue.containsTxData(tx.txData)) {
+    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardTx fail txData not in serviceQueue`)
+    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardTx fail txData not in serviceQueue', tx)
+    return { isValid: false, reason: 'txData not in serviceQueue for ClaimReward tx' }
+  }
+
+  // Verify the transaction type in service queue
+  const latestEntry = shardus.serviceQueue.getLatestNetworkTxEntryForSubqueueKey(tx.txData.publicKey)
+  if (!latestEntry) {
+    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardTx fail no service queue entry found for publicKey`)
+    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardTx fail no service queue entry found for publicKey', tx)
+    return { isValid: false, reason: 'No service queue entry found for publicKey' }
+  }
+
+  // Verify it's the same transaction by comparing hash
+  const txDataHash = crypto.hashObj(tx.txData)
+  if (latestEntry.hash !== txDataHash) {
+    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardTx fail transaction hash mismatch`)
+    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardTx fail transaction hash mismatch', tx)
+    return { isValid: false, reason: 'Transaction hash mismatch - not the same transaction' }
+  }
+
+  // Verify correct transaction type
+  if (latestEntry.tx.type !== 'nodeReward') {
+    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardTx fail wrong service queue tx type: ${latestEntry.tx.type}`)
+    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardTx fail wrong service queue tx type', tx)
+    return { isValid: false, reason: 'Service queue tx must be nodeReward type' }
+  }
+
+  // check txData matches tx
+  if (tx.txData.endTime !== tx.nodeDeactivatedTime) {
+    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardTx fail txData.endTime does not match tx.nodeDeactivatedTime`)
+    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardTx fail txData.endTime does not match tx.nodeDeactivatedTime', tx)
+    return { isValid: false, reason: 'txData.endTime does not match tx.nodeDeactivatedTime' }
+  }
+
+  if (tx.txData.publicKey !== tx.nominee) {
+    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardTx fail txData.publicKey does not match tx.nominee`)
+    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardTx fail txData.publicKey does not match tx.nominee', tx)
+    return { isValid: false, reason: 'txData.publicKey does not match tx.nominee' }
+  }
+
   /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardTx format success', tx)
   return { isValid: true, reason: '' }
 }
@@ -191,7 +179,7 @@ export function validateClaimRewardState(
   tx: ClaimRewardTX,
   wrappedStates: WrappedStates,
   shardus,
-  mustUseAdminCert = false
+  isAdminCertUnexpired = false
 ): { result: string; reason: string } {
   /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validating claimRewardTX', tx)
   const isValid = crypto.verifyObj(tx)
@@ -201,7 +189,7 @@ export function validateClaimRewardState(
     return { result: 'fail', reason: 'Invalid signature' }
   }
 
-  if (!ShardeumFlags.enableClaimRewardAdminCert && mustUseAdminCert) {
+  if (!ShardeumFlags.enableClaimRewardAdminCert && isAdminCertUnexpired) {
     /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardState fail Reward is disabled for admin cert or golden ticket node`)
     /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardState fail Reward is disabled for admin cert or golden ticket node', tx)
     return { result: 'fail', reason: 'Reward is disabled for admin cert or golden ticket node' }
@@ -212,11 +200,11 @@ export function validateClaimRewardState(
   if (isNodeAccount2(wrappedStates[tx.nominee].data)) {
     nodeAccount = wrappedStates[tx.nominee].data as NodeAccount2
   }
-  // check if the rewardStartTime is non-zero
-  if (nodeAccount.rewardStartTime <= 0) {
-    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardState fail rewardStartTime <= 0`)
-    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardState fail rewardStartTime <= 0', tx)
-    return { result: 'fail', reason: 'rewardStartTime is less than or equal 0' }
+  // check if the rewardStartTime is negative
+  if (nodeAccount.rewardStartTime < 0) {
+    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardState fail rewardStartTime < 0`)
+    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardState fail rewardStartTime < 0', tx)
+    return { result: 'fail', reason: 'rewardStartTime is less than 0' }
   }
 
   // check if nodeAccount.rewardEndTime is already set to tx.nodeDeactivatedTime
@@ -224,30 +212,6 @@ export function validateClaimRewardState(
     /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardState fail rewardEndTime already set`)
     /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardState fail rewardEndTime already set', tx)
     return { result: 'fail', reason: 'rewardEndTime is already set' }
-  }
-
-  const latestCycles = shardus.getLatestCycles(5)
-
-  // This still needs to consider for lost cases, but we have to be careful for refuted back cases
-  let nodeApopedCycle
-  const nodeRemovedCycle = latestCycles.find((cycle) => cycle.removed.includes(tx.deactivatedNodeId))
-  /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('nodeRemovedCycle', nodeRemovedCycle)
-  if (!nodeRemovedCycle) {
-    nodeApopedCycle = latestCycles.find((cycle) => cycle.apoptosized.includes(tx.deactivatedNodeId))
-    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('nodeApopedCycle', nodeApopedCycle)
-    if (!nodeApopedCycle) {
-      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validateClaimRewardState fail not found on both removed or apoped lists', tx)
-      /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateClaimRewardState fail not found on both removed or apoped lists`)
-      return { result: 'fail', reason: 'The nodeId is not found in the recently removed or apoped nodes!' }
-    }
-  }
-  if (
-    (nodeRemovedCycle && nodeRemovedCycle.start !== tx.nodeDeactivatedTime) ||
-    (nodeApopedCycle && nodeApopedCycle.start !== tx.nodeDeactivatedTime)
-  ) {
-    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validate InitRewardTimes fail nodeActivedCycle.start !== tx.nodeActivatedTime', tx)
-    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validate InitRewardTimes fail nodeActivedCycle.start !== tx.nodeActivatedTime`)
-    return { result: 'fail', reason: 'The cycle start time and nodeActivatedTime does not match!' }
   }
 
   const nominee_nodeAcc = wrappedStates[tx.nominee].data as NodeAccount2
@@ -268,10 +232,10 @@ export async function applyClaimRewardTx(
   txId: string,
   txTimestamp: number,
   applyResponse: ShardusTypes.ApplyResponse,
-  mustUseAdminCert = false
+  isAdminCertUnexpired = false
 ): Promise<void> {
   if (ShardeumFlags.VerboseLogs) console.log(`Running applyClaimRewardTx`, tx, wrappedStates)
-  const isValidRequest = validateClaimRewardState(tx, wrappedStates, shardus, mustUseAdminCert)
+  const isValidRequest = validateClaimRewardState(tx, wrappedStates, shardus, isAdminCertUnexpired)
   if (isValidRequest.result === 'fail') {
     /* prettier-ignore */
     /* prettier-ignore */ if (logFlags.dapp_verbose) console.log(`Invalid claimRewardTx, nominee ${tx.nominee}, reason: ${isValidRequest.reason}`)
@@ -301,29 +265,39 @@ export async function applyClaimRewardTx(
   }
 
   /* eslint-enable security/detect-object-injection */
-
-  const nodeRewardAmountUsd = _base16BNParser(network.current.nodeRewardAmountUsd) //BigInt(Number('0x' +
-  const nodeRewardAmount = scaleByStabilityFactor(nodeRewardAmountUsd, AccountsStorage.cachedNetworkAccount)
+  const currentRate = _base16BNParser(network.current.nodeRewardAmountUsd) //BigInt(Number('0x' +
+  const rate = nodeAccount.rewardRate > currentRate ? nodeAccount.rewardRate : currentRate
+  const nodeRewardAmount = scaleByStabilityFactor(rate, network)
   const nodeRewardInterval = BigInt(network.current.nodeRewardInterval)
 
-  if (nodeAccount.rewardStartTime <= 0) {
-    nestedCountersInstance.countEvent('shardeum-staking', `applyClaimRewardTx fail rewardStartTime <= 0`)
-    shardus.applyResponseSetFailed(
-      applyResponse,
-      `applyClaimReward failed because rewardStartTime is less than or equal 0`
-    )
+  if (nodeAccount.rewardStartTime < 0) {
+    nestedCountersInstance.countEvent('shardeum-staking', `applyClaimRewardTx fail rewardStartTime < 0`)
+    shardus.applyResponseSetFailed(applyResponse, `applyClaimReward failed because rewardStartTime is less than 0`)
     return
   }
 
-  const durationInNetwork = tx.nodeDeactivatedTime - nodeAccount.rewardStartTime
-  if (durationInNetwork <= 0) {
-    nestedCountersInstance.countEvent('shardeum-staking', `applyClaimRewardTx fail durationInNetwork <= 0`)
+  let durationInNetwork = tx.nodeDeactivatedTime - nodeAccount.rewardStartTime
+  if (durationInNetwork < 0) {
+    nestedCountersInstance.countEvent('shardeum-staking', `applyClaimRewardTx fail durationInNetwork < 0`)
     //throw new Error(`applyClaimReward failed because durationInNetwork is less than or equal 0`)
-    shardus.applyResponseSetFailed(
-      applyResponse,
-      `applyClaimReward failed because durationInNetwork is less than or equal 0`
-    )
+    shardus.applyResponseSetFailed(applyResponse, `applyClaimReward failed because durationInNetwork is less than 0`)
     return
+  }
+
+  // Apply maximum reward duration cap to prevent exploitation
+  const MAX_REWARD_DURATION_DAYS = 365 // 1 year maximum
+  const MAX_REWARD_DURATION_MS = MAX_REWARD_DURATION_DAYS * 24 * 60 * 60 * 1000
+  if (durationInNetwork > MAX_REWARD_DURATION_MS) {
+    /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`Capping reward duration from ${durationInNetwork}ms to ${MAX_REWARD_DURATION_MS}ms for nominee ${tx.nominee}`)
+    nestedCountersInstance.countEvent('shardeum-staking', `applyClaimRewardTx duration capped`)
+    durationInNetwork = MAX_REWARD_DURATION_MS
+  }
+
+  // special case for seed nodes:
+  // they have 0 rewardStartTime and will not be rewarded but the claim tx should still be applied
+  if (nodeAccount.rewardStartTime === 0) {
+    nestedCountersInstance.countEvent('shardeum-staking', `seed node claim reward ${nodeAccount.id}`)
+    durationInNetwork = 0
   }
 
   if (nodeAccount.rewarded === true) {
@@ -342,28 +316,45 @@ export async function applyClaimRewardTx(
   //re-parse reward since it was saved as hex
   nodeAccount.reward = _base16BNParser(nodeAccount.reward)
   //add the reward because nodes can cycle without unstaking
+  const nodeRewardCap = _base16BNParser(network.current.nodeRewardCap)
+
+  if (rewardedAmount > nodeRewardCap) {
+    nestedCountersInstance.countEvent('shardeum-staking', 'applyClaimRewardTx failed nodeRewardCap exceeded')
+    if (logFlags.dapp_verbose) {
+      console.log(
+        `applyClaimRewardTx fail nodeRewardCap exceeded: rewardedAmount=${_readableSHM(
+          rewardedAmount
+        )}, cap=${_readableSHM(nodeRewardCap)}, nominee=${tx.nominee}`
+      )
+    }
+    shardus.applyResponseSetFailed(
+      applyResponse,
+      `applyClaimReward failed: nodeRewardCap exceeded for nominee ${tx.nominee} rewardedAmount: ${_readableSHM(
+        rewardedAmount
+      )}, cap: ${_readableSHM(nodeRewardCap)}`
+    )
+    return
+  }
+
   nodeAccount.reward = nodeAccount.reward + rewardedAmount
+
   nodeAccount.timestamp = txTimestamp
 
   nodeAccount.rewarded = true
 
   // update the node account historical stats
-  nodeAccount.nodeAccountStats.totalReward =
-    _base16BNParser(nodeAccount.nodeAccountStats.totalReward) + rewardedAmount
-  nodeAccount.nodeAccountStats.history.push({ b: nodeAccount.rewardStartTime, e: nodeAccount.rewardEndTime })
+  nodeAccount.nodeAccountStats.totalReward = _base16BNParser(nodeAccount.nodeAccountStats.totalReward) + rewardedAmount
+  nodeAccount.nodeAccountStats.history.push({
+    b: nodeAccount.rewardStartTime,
+    e: nodeAccount.rewardEndTime,
+  })
 
   const shardeumState = getApplyTXState(txId)
   shardeumState._transactionState.appData = {}
 
   if (operatorAccount?.operatorAccountInfo == null) {
-    nestedCountersInstance.countEvent(
-      'shardeum-staking',
-      'claiming reward on account with no `operatorAccountInfo`'
-    )
-    shardus.applyResponseSetFailed(
-      applyResponse,
-      'applyClaimReward failed because `operatorAccountInfo` is null'
-    )
+    nestedCountersInstance.countEvent('shardeum-staking', 'claiming reward on account with no `operatorAccountInfo`')
+    shardus.applyResponseSetFailed(applyResponse, 'applyClaimReward failed because `operatorAccountInfo` is null')
     return
   }
 
@@ -376,8 +367,7 @@ export async function applyClaimRewardTx(
     _base16BNParser(operatorAccount.operatorAccountInfo.operatorStats.totalNodeReward) + rewardedAmount
   operatorAccount.operatorAccountInfo.operatorStats.totalNodeTime += durationInNetwork
 
-  operatorAccount.operatorAccountInfo.operatorStats.lastStakedNodeKey =
-    operatorAccount.operatorAccountInfo.nominee
+  operatorAccount.operatorAccountInfo.operatorStats.lastStakedNodeKey = operatorAccount.operatorAccountInfo.nominee
 
   // hmm may be we don't need this as we are not updating nonce and balance
   const operatorEVMAddress: Address = Address.fromString(tx.nominator)
@@ -393,13 +383,7 @@ export async function applyClaimRewardTx(
     if (WrappedEVMAccountFunctions.isInternalAccount(nodeAccount)) {
       wrappedChangedNodeAccount = WrappedEVMAccountFunctions._shardusWrappedAccount(nodeAccount)
     }
-    shardus.applyResponseAddChangedAccount(
-      applyResponse,
-      tx.nominee,
-      wrappedChangedNodeAccount,
-      txId,
-      txTimestamp
-    )
+    shardus.applyResponseAddChangedAccount(applyResponse, tx.nominee, wrappedChangedNodeAccount, txId, txTimestamp)
 
     let wrappedChangedOperatorAccount: ShardusTypes.WrappedData
     /* eslint-disable security/detect-object-injection */

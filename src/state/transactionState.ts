@@ -1,12 +1,4 @@
-import {
-  Account,
-  Address,
-  bytesToHex,
-  equalsBytes,
-  hexToBytes,
-  KECCAK256_NULL,
-  unpadBytes,
-} from '@ethereumjs/util'
+import { Account, Address, bytesToHex, equalsBytes, hexToBytes, KECCAK256_NULL, unpadBytes } from '@ethereumjs/util'
 import { ShardeumState } from '.'
 import { ShardeumFlags } from '../shardeum/shardeumFlags'
 import { zeroAddressAccount, zeroAddressStr } from '../utils'
@@ -17,8 +9,9 @@ import { fixDeserializedWrappedEVMAccount } from '../shardeum/wrappedEVMAccountF
 import { Trie } from '@ethereumjs/trie'
 import { keccak256 } from 'ethereum-cryptography/keccak.js'
 import { RLP } from '@ethereumjs/rlp'
-import { Utils } from '@shardus/types'
+import { Utils } from '@shardeum-foundation/lib-types'
 import { shardeumGetTime } from '..'
+import { nestedCountersInstance } from '@shardeum-foundation/core'
 
 export type accountEvent = (transactionState: TransactionState, address: string) => Promise<boolean>
 export type contractStorageEvent = (
@@ -79,12 +72,20 @@ export interface WarmupStats {
   cacheEmptyReqMiss: number
 }
 
+export enum RunType {
+  Apply = 'Apply',
+  PreRun = 'PreRun',
+  Call = 'Call',
+}
+
 export default class TransactionState {
   //Shardus TXID
   linkedTX: string
 
   // link to the shardeumState singleton (todo refactor this as non member instance)
   shardeumState: ShardeumState
+
+  runType: RunType
 
   // account data
   firstAccountReads: Map<string, Uint8Array>
@@ -153,10 +154,10 @@ export default class TransactionState {
 
   private static fixAccountUint8Arrays(account): void {
     if (account.storageRoot && account.storageRoot.data) {
-      account.storageRoot = Uint8Array.from(account.storageRoot.data)
+      account.storageRoot = Uint8Array.from(Object.values(account.storageRoot.data))
     }
     if (account.codeHash?.data) {
-      account.codeHash = Uint8Array.from(account.codeHash.data)
+      account.codeHash = Uint8Array.from(Object.values(account.codeHash.data))
     }
     if (Buffer.isBuffer(account.storageRoot) === false && typeof account.storageRoot === 'object') {
       account.storageRoot = Uint8Array.from(Object.values(account.storageRoot))
@@ -197,13 +198,16 @@ export default class TransactionState {
     callbacks: ShardeumStorageCallbacks,
     linkedTX,
     firstReads: Map<string, Uint8Array>,
-    firstContractStorageReads: Map<string, Map<string, Uint8Array>>
+    firstContractStorageReads: Map<string, Map<string, Uint8Array>>,
+    runType: RunType
   ): void {
     this.createdTimestamp = shardeumGetTime()
 
     this.linkedTX = linkedTX
 
     this.shardeumState = shardeumState
+
+    this.runType = runType
 
     //callbacks for storage events
     this.accountMissCB = callbacks.storageMiss
@@ -347,12 +351,7 @@ export default class TransactionState {
     //store all writes to the persistant trie.
   }
 
-  async getAccount(
-    worldStateTrie: Trie,
-    address: Address,
-    originalOnly: boolean,
-    canThrow: boolean
-  ): Promise<Account> {
+  async getAccount(worldStateTrie: Trie, address: Address, originalOnly: boolean, canThrow: boolean): Promise<Account> {
     const addressString = address.toString()
     let account: Account
     if (ShardeumFlags.Virtual0Address && addressString === zeroAddressStr) {
@@ -418,6 +417,22 @@ export default class TransactionState {
       throw new Error(`unable to proceed, cant involve account for txId ${this.linkedTX}`)
     }
 
+    //  check this before trying to read from local db at this point
+    // we need an extra check if this is executeCreate or executeCall (not a simple SHM transfer)
+    const codeBytesInvolved = this.firstContractBytesReads.size > 0 || this.allContractBytesWrites.size > 0
+    if (
+      this.runType === RunType.Apply &&
+      ShardeumFlags.evmFailOnUnexpectedAccount &&
+      codeBytesInvolved &&
+      AccountsStorage.cachedNetworkAccount?.current?.smartContractSupport
+    ) {
+      if (this.debugTrace) {
+        this.debugTraceLog(`getAccount: addr:${addressString} v:notFound. failOnUnexpected EOA/CA account`)
+      }
+      nestedCountersInstance.countEvent('transactionState', 'getAccountFailOnUnexpectedAccount')
+      throw new Error('EOA/CA account miss during apply()')
+    }
+
     let storedRlp: Uint8Array
 
     //get from accounts
@@ -444,12 +459,18 @@ export default class TransactionState {
     //attempt to get data from tryGetRemoteAccountCB
     //this can be a long wait only suitable in some cases
     if (account == undefined) {
-      const wrappedEVMAccount = await this.tryGetRemoteAccountCB(
-        this,
-        AccountType.Account,
-        addressString,
-        null
-      )
+      const wrappedEVMAccount = await this.tryGetRemoteAccountCB(this, AccountType.Account, addressString, null)
+      if (
+        this.runType === RunType.Apply &&
+        ShardeumFlags.evmFailOnUnexpectedAccount &&
+        AccountsStorage.cachedNetworkAccount?.current?.smartContractSupport
+      ) {
+        if (this.debugTrace) {
+          this.debugTraceLog(`getAccount: addr:${addressString} v:notFound. failOnUnexpected EOA/CA account2`)
+        }
+        nestedCountersInstance.countEvent('transactionState', 'getAccountFailOnUnexpectedAccount 2')
+        throw new Error('storage account miss during apply()')
+      }
       if (wrappedEVMAccount != undefined) {
         //get account aout of the wrapped evm account
         account = wrappedEVMAccount.account
@@ -487,8 +508,7 @@ export default class TransactionState {
       return account
     }
 
-    if (this.debugTrace)
-      this.debugTraceLog(`getAccount: addr:${addressString} v:${Utils.safeStringify(account)}`)
+    if (this.debugTrace) this.debugTraceLog(`getAccount: addr:${addressString} v:${Utils.safeStringify(account)}`)
     // storage hit!!! data exists in this shard
     //put this in our first reads map
     this.firstAccountReads.set(addressString, storedRlp)
@@ -522,8 +542,7 @@ export default class TransactionState {
     const accountObj = Account.fromAccountData(account)
     const storedRlp = accountObj.serialize()
 
-    if (this.debugTrace)
-      this.debugTraceLog(`putAccount: addr:${addressString} v:${Utils.safeStringify(accountObj)}`)
+    if (this.debugTrace) this.debugTraceLog(`putAccount: addr:${addressString} v:${Utils.safeStringify(accountObj)}`)
 
     //this.allAccountWrites.set(addressString, storedRlp)
 
@@ -549,6 +568,9 @@ export default class TransactionState {
     const accountObj = Account.fromAccountData(account)
     const storedRlp = accountObj.serialize()
     this.firstAccountReads.set(addressString, storedRlp)
+
+    if (this.debugTrace)
+      this.debugTraceLog(`insertFirstAccountReads: addr:${addressString} v:${Utils.safeStringify(accountObj)}`)
   }
 
   async getContractCode(
@@ -562,8 +584,7 @@ export default class TransactionState {
     //first get the account so we can have the correct code hash to look at
     const contractAccount = await this.getAccount(worldStateTrie, contractAddress, originalOnly, canThrow)
     if (contractAccount == undefined) {
-      if (this.debugTrace)
-        this.debugTraceLog(`getContractCode: addr:${addressString} Found no contract account`)
+      if (this.debugTrace) this.debugTraceLog(`getContractCode: addr:${addressString} Found no contract account`)
       return
     }
     const codeHash = contractAccount.codeHash
@@ -598,6 +619,26 @@ export default class TransactionState {
 
     if (this.accountInvolvedCB(this, addressString, true) === false) {
       throw new Error(`unable to proceed, cant involve contract bytes account for txId ${this.linkedTX}`)
+    }
+    //  check this before trying to read from local db at this point
+    // we need an extra check if this is executeCreate or executeCall (not a simple SHM transfer)
+    const codeBytesInvolved = this.firstContractBytesReads.size > 0 || this.allContractBytesWrites.size > 0
+    // also need to check if it is querying empty code byte
+    const isEmptyCode = equalsBytes(codeHash, KECCAK256_NULL)
+    if (
+      this.runType === RunType.Apply &&
+      ShardeumFlags.evmFailOnUnexpectedAccount &&
+      codeBytesInvolved &&
+      isEmptyCode === false &&
+      AccountsStorage.cachedNetworkAccount?.current?.smartContractSupport
+    ) {
+      if (this.debugTrace) {
+        this.debugTraceLog(
+          `getContractCode: addr:${addressString} codeHash: ${codeHashStr} v:notFound. failOnUnexpected codeByte account`
+        )
+      }
+      nestedCountersInstance.countEvent('transactionState', 'getContractCodeFailOnUnexpectedAccount')
+      throw new Error('codebyte miss during apply()')
     }
 
     let storedCodeByte: Uint8Array
@@ -649,9 +690,7 @@ export default class TransactionState {
     }
 
     if (this.debugTrace)
-      this.debugTraceLog(
-        `getContractCode: addr:${addressString} codeHashStr:${codeHashStr} v:${codeBytes.length}`
-      )
+      this.debugTraceLog(`getContractCode: addr:${addressString} codeHashStr:${codeHashStr} v:${codeBytes.length}`)
 
     // storage hit!!! data exists in this shard
     //put this in our first reads map
@@ -684,9 +723,7 @@ export default class TransactionState {
 
     if (this.debugTrace)
       this.debugTraceLog(
-        `putContractCode: addr:${addressString} codeHash:${codeHashStr} v:${bytesToHex(
-          contractByteWrite.contractByte
-        )}`
+        `putContractCode: addr:${addressString} codeHash:${codeHashStr} v:${bytesToHex(contractByteWrite.contractByte)}`
       )
 
     this.allContractBytesWrites.set(codeHashStr, contractByteWrite)
@@ -709,6 +746,9 @@ export default class TransactionState {
     }
     this.firstContractBytesReads.set(codeHashStr, { codeHash, contractByte: codeByte, contractAddress })
     this.touchedCAs.add(addressString)
+
+    if (this.debugTrace)
+      this.debugTraceLog(`insertFirstContractBytesReads: addr:${addressString} codeHash:${codeHashStr} v:<not loggee>`)
   }
 
   async getContractStorage(
@@ -726,9 +766,7 @@ export default class TransactionState {
         const contractStorageWrites = this.allContractStorageWrites.get(addressString)
         if (contractStorageWrites.has(keyString)) {
           const storedRlp = contractStorageWrites.get(keyString)
-          const returnValue = storedRlp
-            ? (RLP.decode(storedRlp ?? new Uint8Array(0)) as Uint8Array)
-            : undefined
+          const returnValue = storedRlp ? (RLP.decode(storedRlp ?? new Uint8Array(0)) as Uint8Array) : undefined
           if (this.debugTrace)
             this.debugTraceLog(
               `getContractStorage: (contractStorageWrites) addr:${addressString} key:${keyString} v:${
@@ -757,6 +795,20 @@ export default class TransactionState {
     if (this.contractStorageInvolvedCB(this, addressString, keyString, false) === false) {
       throw new Error('unable to proceed, cant involve contract storage')
     }
+    //  check this before trying to read from local db at this point
+    if (
+      this.runType === RunType.Apply &&
+      ShardeumFlags.evmFailOnUnexpectedAccount &&
+      AccountsStorage.cachedNetworkAccount?.current?.smartContractSupport
+    ) {
+      if (this.debugTrace) {
+        this.debugTraceLog(
+          `getContractStorage: addr:${addressString} key:${keyString} v:notFound. failOnUnexpected storage account`
+        )
+      }
+      nestedCountersInstance.countEvent('transactionState', 'getContractStorageFailOnUnexpected')
+      throw new Error('storage account miss during apply()')
+    }
 
     let storedRlp
     let storedValue
@@ -764,11 +816,7 @@ export default class TransactionState {
     //get from accounts db
     //throw new Error('get from accounts db')
     // toShardusAddressWithKey.. use contract address followed by key
-    const storageShardusAddress = toShardusAddressWithKey(
-      addressString,
-      keyString,
-      AccountType.ContractStorage
-    )
+    const storageShardusAddress = toShardusAddressWithKey(addressString, keyString, AccountType.ContractStorage)
     const wrappedAccount = await AccountsStorage.getAccount(storageShardusAddress)
     if (wrappedAccount != null) {
       fixDeserializedWrappedEVMAccount(wrappedAccount)
@@ -814,8 +862,7 @@ export default class TransactionState {
       //event callback to inidicate we do not have the account in this shard
       const isRemoteShard = await this.contractStorageMissCB(this, addressString, keyString)
 
-      if (this.debugTrace)
-        this.debugTraceLog(`getContractStorage: addr:${addressString} key:${keyString} v:notFound`)
+      if (this.debugTrace) this.debugTraceLog(`getContractStorage: addr:${addressString} key:${keyString} v:notFound`)
 
       if (canThrow && isRemoteShard) throw new Error('account not available') //todo smarter throw?
 
@@ -863,9 +910,7 @@ export default class TransactionState {
 
     if (this.debugTrace)
       this.debugTraceLog(
-        `putContractStorage: addr:${addressString} key:${keyString} v:${
-          value ? bytesToHex(value) : undefined
-        }`
+        `putContractStorage: addr:${addressString} key:${keyString} v:${value ? bytesToHex(value) : undefined}`
       )
 
     //here is our take on things:
@@ -904,6 +949,13 @@ export default class TransactionState {
     }
     contractStorageReads.set(keyString, storedRlp)
     this.touchedCAs.add(addressString)
+
+    if (this.debugTrace)
+      this.debugTraceLog(
+        `insertFirstContractStorageReads: addr:${addressString} key:${keyString} v:${
+          value ? bytesToHex(value) : undefined
+        }`
+      )
   }
 
   //should go away with SaveEVMTries = false
@@ -1015,10 +1067,15 @@ export default class TransactionState {
     //this.allAccountWrites.clear()
   }
 
-  revert(): void {
+  revert(message: string): void {
     if (ShardeumFlags.CheckpointRevertSupport === false) {
       return
     }
+
+    // always on for now consider. before merge to dev curate this log.
+    this.debugTraceLog(`revert: ${message} tx:${this.linkedTX} message:${message}`)
+    // temp but spammy counter to make things easier to debug. curate this later
+    nestedCountersInstance.countEvent('transactionState', `revert:${message} tx:${this.linkedTX}`)
 
     //we need checkpoint / revert stack support for accounts so that gas is handled correctly
 
@@ -1042,6 +1099,8 @@ export default class TransactionState {
       // how does that apply to what we have given that we have no cache.
       //this.flushToCommittedValues()
     }
+
+    if (this.debugTrace) this.debugTraceLog(`revert callstack: ${new Error().stack}`)
 
     if (ShardeumFlags.VerboseLogs) {
       // monitor counts the last tried remote accounts

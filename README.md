@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/shardeum/shardeum/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License"></a>
   <a href="https://discord.com/invite/shardeum"><img src="https://img.shields.io/discord/933959587462254612?logo=discord" alt="Discord"></a>
-  <a href="https://twitter.com/Shardeum"><img src="https://img.shields.io/twitter/follow/Shardeum?style=social" alt="Twitter"></a>
+  <a href="https://x.com/Shardeum"><img src="https://img.shields.io/twitter/follow/Shardeum?style=social" alt="Twitter"></a>
 </p>
 
 ## Table of Contents
@@ -22,6 +22,7 @@
 - [Running the Network Locally](#running-the-network-locally)
   - [Running the JSON-RPC Server](#running-the-json-rpc-server)
 - [Testing with MetaMask](#testing-with-metamask)
+- [Testing with Jest](#testing-with-jest)
 - [Stopping and Cleaning Up](#stopping-and-cleaning-up)
 - [Health Checks](#health-checks)
 - [Contributing](#contributing)
@@ -44,8 +45,8 @@ Shardeum is an innovative EVM-compliant blockchain platform that leverages dynam
 
 ### Prerequisites
 
-- Node.js (v18.16.1)
-- npm (v9.5.1)
+- Node.js (v18.19.1)
+- npm (v10.2.4)
 - Rust (v1.74.1)
 - Docker (optional, for containerized deployment)
 
@@ -76,10 +77,15 @@ npm ci
 3. Network Configuration:
 
 ```bash
-git apply debug-10-nodes.patch
+export LOAD_JSON_CONFIGS=[full-path-to-your-local-shardeum-repo]/debug-10-nodes.config.json
+```
+For instance, if your local shardeum repo is on this path `/Users/john/Desktop/projects/shardeum/` then you would run:
+
+```
+export LOAD_JSON_CONFIGS=/Users/john/Desktop/projects/shardeum/debug-10-nodes.config.json
 ```
 
-Learn more about the different config options [here](local)
+Learn more about the different config options [here](local-environment-setup.md)
 
 4. Compile project
 
@@ -90,8 +96,8 @@ npm run prepare
 5. Install the Shardus CLI:
 
 ```bash
-npm install -g shardus
-npm update @shardus/archiver
+npm install -g @shardeum-foundation/tools-shardus-cli
+npm update @shardeum-foundation/archiver
 ```
 
 ## Running the Network Locally
@@ -133,6 +139,18 @@ To test your local Shardeum network using MetaMask:
 - Currency Symbol: SHM
 - Block Explorer URL: http://localhost:6001/
 
+3. Obtaining Test Tokens and Configuring the Genesis File: To receive SHM tokens for testing on your local Shardeum network, you need to add your wallet address to the [src/config/genesis.json](src/config/genesis.json) file. Open this file in a text editor and add an entry for your wallet address with the desired SHM balance like this:
+
+```json
+"YOUR-WALLET-ADDRESS": {
+    "wei": "200000000000000000000000000"
+},
+```
+
+## Testing with Jest
+
+`src/index.ts` is mocked for all tests. You can see how its mocked out in the `test/unit/setup.ts` file. Don't import the `index` file directly if you can since it has a lot of dependencies, import the specific files you need in your implementation or test files.
+
 ## Stopping and Cleaning Up
 
 To stop the network and clean up resources:
@@ -155,7 +173,7 @@ We welcome contributions! Please see our [Contribution Guidelines](CONTRIBUTING.
 
 - [GitHub Discussions](https://github.com/shardeum/shardeum/discussions)
 - [Discord](https://discord.com/invite/shardeum)
-- [Twitter](https://twitter.com/Shardeum)
+- [X (formerly Twitter)](https://x.com/Shardeum)
 
 ## License
 

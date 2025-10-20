@@ -1,10 +1,9 @@
 import { DecimalString } from './shardeumTypes'
 
-interface ShardeumFlags {
+export interface ShardeumFlags {
   contractStorageKeySilo: boolean
   contractStoragePrefixBitLength: number
   contractCodeKeySilo: boolean
-  globalCodeBytes: boolean
   VerboseLogs: boolean
   debugTraceLogs: boolean
   Virtual0Address: boolean
@@ -33,6 +32,8 @@ interface ShardeumFlags {
       direct: number
     }
     ['tx/:hash']: number
+    ['canUnstake/:nominee/:nominator']: number
+    ['canStake/:nominee']: number
   }
   DebugRestoreFile: string //'accounts-by-ts.json'
   DebugRestoreArchiveBatch: number
@@ -90,7 +91,6 @@ interface ShardeumFlags {
   baselineTxFee: string
   lowStakePercent: number
   removeTokenBalanceCache: boolean
-  enableNodeSlashing: boolean
   penaltyPercent: number
   receiptLogIndexFix: boolean
   blockedAtVerbose: boolean
@@ -101,6 +101,7 @@ interface ShardeumFlags {
   supportEstimateGas: boolean
   startInServiceMode: boolean
   allowedEndpointsInServiceMode: string[]
+  controlledRPCEndpoints: string[] // Controlled by the network parameters
   enableRIAccountsCache: boolean
   riAccountsCacheSize: number
   riAccountsDeleteBatchSize: number
@@ -115,17 +116,26 @@ interface ShardeumFlags {
   collectorUrl: string
   aalgWarmupSleep: number
   internalTxTimestampFix: boolean
+  unifiedAccountBalanceEnabled: boolean
   debugExtraNonceLookup: boolean
   cleanStaleShardeumStateMap: boolean
   beta1_11_2: boolean
+  evmFailOnUnexpectedAccount: boolean
+  numberOfAccessListRetry: number
+  useFutureBlockForAccessList: boolean
   failedStakeReceipt: boolean // For stake/unstake TXs that fail the checks in apply(), create an EVM receipt marked as failed
+  debugDefaultBalance: string
+  debugGlobalAccountUpdateFail: boolean
+  ticketTypesEnabled: boolean
+  debugTxEnabled: boolean
+  enableArchiverNetworkAccountValidation: boolean
+  accessListSizeLimit: number
 }
 
 export const ShardeumFlags: ShardeumFlags = {
   contractStorageKeySilo: true,
   contractStoragePrefixBitLength: 3,
   contractCodeKeySilo: false,
-  globalCodeBytes: false,
   VerboseLogs: false,
   debugTraceLogs: false,
   Virtual0Address: true,
@@ -142,7 +152,7 @@ export const ShardeumFlags: ShardeumFlags = {
   CheckNonce: true,
   txNoncePreCheck: false,
   txBalancePreCheck: true,
-  autoGenerateAccessList: true,
+  autoGenerateAccessList: true, // this is gated by smartContractSupport.  It is used to generate access list for smart contract calls.
   forwardGenesisAccounts: true,
   UseDBForAccounts: true,
   AppliedTxsMaps: false,
@@ -172,6 +182,8 @@ export const ShardeumFlags: ShardeumFlags = {
     ['contract/accesslist']: { endpoint: 5, direct: 20 },
     ['contract/estimateGas']: { endpoint: 5, direct: 20 },
     ['tx/:hash']: 5,
+    ['canUnstake/:nominee/:nominator']: 5,
+    ['canStake/:nominee']: 5,
   },
   generateMemoryPatternData: true,
   StakingEnabled: true,
@@ -225,7 +237,6 @@ export const ShardeumFlags: ShardeumFlags = {
 
   // 1.4.1 migration
   removeTokenBalanceCache: true,
-  enableNodeSlashing: true,
 
   //  This setting is not part of 1.4.1 migration
   penaltyPercent: 0.2, //this is just a setting and does not need to be adjusted for migration
@@ -252,10 +263,12 @@ export const ShardeumFlags: ShardeumFlags = {
     'GET /eth_gasPrice',
     'GET /account/*',
     'GET /eth_getCode',
+    'GET /canUnstake/*',
+    'GET /canStake/*',
   ],
-
+  controlledRPCEndpoints: ['contract/estimateGas'],
   numberOfNodesToInjectPenaltyTx: 5,
-  loadGenesisNodeNetworkConfigToNetworkAccount: false,
+  loadGenesisNodeNetworkConfigToNetworkAccount: true,
   networkAccountCacheDuration: 3600, // 60 minutes
   enableClaimRewardAdminCert: true,
   debugLocalAALG: false,
@@ -274,7 +287,18 @@ export const ShardeumFlags: ShardeumFlags = {
   cleanStaleShardeumStateMap: false,
   beta1_11_2: true,
 
+  evmFailOnUnexpectedAccount: true, //gated by smartContractSupport. ensures that fetched state is correct when running smart contract apply()
+  // This is to ensure that we fail a transaction if the accounts were not identified and fetched up front.
+  numberOfAccessListRetry: 3,
+  useFutureBlockForAccessList: true,
   failedStakeReceipt: true,
+  unifiedAccountBalanceEnabled: true,
+  debugDefaultBalance: '0',
+  debugGlobalAccountUpdateFail: false,
+  ticketTypesEnabled: false,
+  debugTxEnabled: false,
+  enableArchiverNetworkAccountValidation: false, //  Enable/disable network account basic validations from archiver
+  accessListSizeLimit: 5,
 }
 
 export function updateShardeumFlag(key: string, value: string | number | boolean): void {

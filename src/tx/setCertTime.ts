@@ -1,6 +1,5 @@
-import { nestedCountersInstance, Shardus, ShardusTypes } from '@shardus/core'
-import * as crypto from '@shardus/crypto-utils'
-import { ONE_SECOND } from '../shardeum/shardeumConstants'
+import { nestedCountersInstance, Shardus, ShardusTypes } from '@shardeum-foundation/core'
+import { networkAccount, ONE_SECOND } from '../shardeum/shardeumConstants'
 import config from '../config'
 import { getNodeAccountWithRetry, InjectTxToConsensor } from '../handlers/queryCertificate'
 import { toShardusAddress } from '../shardeum/evmAddress'
@@ -13,6 +12,7 @@ import {
   WrappedEVMAccount,
   WrappedStates,
   InjectTxResponse,
+  isNetworkAccount,
 } from '../shardeum/shardeumTypes'
 import * as WrappedEVMAccountFunctions from '../shardeum/wrappedEVMAccountFunctions'
 import { fixDeserializedWrappedEVMAccount } from '../shardeum/wrappedEVMAccountFunctions'
@@ -21,10 +21,13 @@ import { getRandom, scaleByStabilityFactor, _base16BNParser, _readableSHM } from
 
 import { createInternalTxReceipt, logFlags, shardeumGetTime } from '..'
 import { bigIntToHex, isValidAddress } from '@ethereumjs/util'
-import { Utils } from '@shardus/types'
+import { Utils } from '@shardeum-foundation/lib-types'
+import { SafeBalance } from '../utils/safeMath'
+import { isInternalTx, verify } from '../setup/helpers'
+import { NetworkAccount } from '../types/NetworkAccount'
 
 export function isSetCertTimeTx(tx): boolean {
-  if (tx.isInternalTx && tx.internalTXType === InternalTXType.SetCertTime) {
+  if (isInternalTx(tx) && tx.internalTXType === InternalTXType.SetCertTime) {
     return true
   }
   return false
@@ -40,10 +43,7 @@ export type setCertTimeTx = {
 }
 
 export function getCertCycleDuration(): number {
-  if (
-    AccountsStorage.cachedNetworkAccount &&
-    AccountsStorage.cachedNetworkAccount.current.certCycleDuration !== null
-  ) {
+  if (AccountsStorage.cachedNetworkAccount && AccountsStorage.cachedNetworkAccount.current.certCycleDuration !== null) {
     return AccountsStorage.cachedNetworkAccount.current.certCycleDuration
   }
   return ShardeumFlags.certCycleDuration
@@ -102,7 +102,7 @@ export function validateSetCertTimeTx(tx: SetCertTime): { isValid: boolean; reas
     return { isValid: false, reason: 'Timestamp in cert tx must be > 0' }
   }
   try {
-    if (!crypto.verifyObj(tx)) return { isValid: false, reason: 'Invalid signature for SetCertTime tx' }
+    if (!verify(tx, tx.nominee)) return { isValid: false, reason: 'Invalid signature for SetCertTime tx' }
   } catch (e) {
     return { isValid: false, reason: 'Invalid signature for SetCertTime tx' }
   }
@@ -131,6 +131,20 @@ export function validateSetCertTimeState(
         reason: `Found no wrapped state for operator account ${tx.nominator}`,
       }
   } else {
+    const transactionNominee = tx.nominee
+    const operatorNominee = operatorEVMAccount.operatorAccountInfo.nominee
+
+    /* prettier-ignore */ if (logFlags.dapp_verbose) console.log(`transactionNominee: ${transactionNominee}, operatorNominee: ${operatorNominee}`)
+
+    if (transactionNominee.toLowerCase() !== operatorNominee.toLowerCase()) {
+      console.log(`NOMINEE MISMATCH - txNominee: ${transactionNominee}, operatorNominee: ${operatorNominee}`)
+      /* prettier-ignore */ if (logFlags.dapp_verbose) console.log(`Transaction nominee ${transactionNominee} and original operator nominee ${operatorNominee} MISMATCH!!`)
+      return {
+        result: 'fail',
+        reason: `Transaction nominee ${transactionNominee} and original operator nominee ${operatorNominee} MISMATCH!!`,
+      }
+    }
+
     if (operatorEVMAccount && operatorEVMAccount.operatorAccountInfo) {
       try {
         committedStake = _base16BNParser(operatorEVMAccount.operatorAccountInfo.stake)
@@ -138,9 +152,9 @@ export function validateSetCertTimeState(
         /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', 'validateSetCertTimeState' + ' stake failed to parse')
         return {
           result: 'fail',
-          reason: `stake failed to parse: ${Utils.safeStringify(
-            operatorEVMAccount.operatorAccountInfo.stake
-          )} er:${er.message}`,
+          reason: `stake failed to parse: ${Utils.safeStringify(operatorEVMAccount.operatorAccountInfo.stake)} er:${
+            er.message
+          }`,
         }
       }
     } else if (operatorEVMAccount && operatorEVMAccount.operatorAccountInfo == null) {
@@ -152,16 +166,23 @@ export function validateSetCertTimeState(
     }
   }
 
-  if (AccountsStorage.cachedNetworkAccount == null && ShardeumFlags.fixCertExpTiming) {
-    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', 'validateSetCertTimeState' + ' Cached network account is null')
+  let network: NetworkAccount
+  // eslint-disable-next-line security/detect-object-injection
+  if (wrappedStates[networkAccount]?.data && isNetworkAccount(wrappedStates[networkAccount].data)) {
+    // eslint-disable-next-line security/detect-object-injection
+    network = wrappedStates[networkAccount].data as NetworkAccount
+  }
+
+  if (network == null) {
+    /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', 'validateSetCertTimeState' + ' Network account is null')
     return {
       result: 'fail',
-      reason: `Cached network account is null`,
+      reason: `Network account is null`,
     }
   }
 
-  const minStakeRequiredUsd = AccountsStorage.cachedNetworkAccount.current.stakeRequiredUsd
-  const minStakeRequired = scaleByStabilityFactor(minStakeRequiredUsd, AccountsStorage.cachedNetworkAccount)
+  const minStakeRequiredUsd = network.current.stakeRequiredUsd
+  const minStakeRequired = scaleByStabilityFactor(minStakeRequiredUsd, network)
 
   /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log( 'validate operator stake', _readableSHM(committedStake), _readableSHM(minStakeRequired), ' committedStake < minStakeRequired : ', committedStake < minStakeRequired )
 
@@ -255,19 +276,24 @@ export function applySetCertTimeTx(
   }
 
   // update operator cert expiration
-  operatorEVMAccount.operatorAccountInfo.certExp =
-    txTimestamp + serverConfig.p2p.cycleDuration * ONE_SECOND * duration
+  operatorEVMAccount.operatorAccountInfo.certExp = txTimestamp + serverConfig.p2p.cycleDuration * ONE_SECOND * duration
 
   // deduct tx fee if certExp is not set yet or far from expiration
   /* prettier-ignore */ if (logFlags.dapp_verbose) console.log(`applySetCertTimeTx shouldChargeTxFee: ${shouldChargeTxFee}`)
 
+  let network: NetworkAccount
+  // eslint-disable-next-line security/detect-object-injection
+  if (wrappedStates[networkAccount]?.data && isNetworkAccount(wrappedStates[networkAccount].data)) {
+    // eslint-disable-next-line security/detect-object-injection
+    network = wrappedStates[networkAccount].data as NetworkAccount
+  }
   let amountSpent = bigIntToHex(BigInt(0))
   if (shouldChargeTxFee) {
-    const costTxFee = scaleByStabilityFactor(
-      BigInt(ShardeumFlags.constantTxFeeUsd),
-      AccountsStorage.cachedNetworkAccount
+    const costTxFee = scaleByStabilityFactor(BigInt(ShardeumFlags.constantTxFeeUsd), network)
+    operatorEVMAccount.account.balance = SafeBalance.subtractBigintBalance(
+      operatorEVMAccount.account.balance,
+      costTxFee
     )
-    operatorEVMAccount.account.balance = operatorEVMAccount.account.balance - costTxFee
     amountSpent = bigIntToHex(costTxFee)
   }
 
@@ -286,15 +312,6 @@ export function applySetCertTimeTx(
   }
 
   if (ShardeumFlags.supportInternalTxReceipt) {
-    createInternalTxReceipt(
-      shardus,
-      applyResponse,
-      tx,
-      tx.nominee,
-      tx.nominator,
-      txTimestamp,
-      txId,
-      amountSpent
-    )
+    createInternalTxReceipt(shardus, applyResponse, tx, tx.nominee, tx.nominator, txTimestamp, txId, amountSpent)
   }
 }

@@ -10,7 +10,7 @@ import { setCachedRIAccount } from './riAccountsCache'
 import { getContextValue } from '../utils/RequestContext'
 import { shardusGet } from '../utils/requests'
 import { Block } from '@ethereumjs/block'
-import { Utils } from '@shardus/types'
+import { Utils } from '@shardeum-foundation/lib-types'
 
 //WrappedEVMAccount
 export let accounts: WrappedEVMAccountMap = {}
@@ -61,10 +61,7 @@ export async function getAccount(address: string): Promise<WrappedEVMAccount> {
   if (isArchiverMode()) {
     const blockContext = getContextValue<Block>('block')
     if (blockContext != undefined) {
-      const accountData = await fetchAccountDataFromCollector(
-        address,
-        '0x' + blockContext.header.number.toString(16)
-      )
+      const accountData = await fetchAccountDataFromCollector(address, '0x' + blockContext.header.number.toString(16))
       return accountData
     }
   }
@@ -119,6 +116,11 @@ export async function getCachedNetworkAccount(): Promise<NetworkAccount> {
 
 export async function setAccount(address: string, account: WrappedEVMAccount): Promise<void> {
   try {
+    if (ShardeumFlags.debugGlobalAccountUpdateFail && address === networkAccount) {
+      console.log('debugGlobalAccountUpdateFail')
+      return
+    }
+
     if (ShardeumFlags.UseDBForAccounts === true) {
       const accountEntry = {
         accountId: address,
@@ -127,9 +129,16 @@ export async function setAccount(address: string, account: WrappedEVMAccount): P
       }
 
       if (account.timestamp === 0) {
-        throw new Error('setAccount timestamp should not be 0')
+        throw new Error(
+          `setAccount timestamp should not be 0. accountId: ${address}, data: ${JSON.stringify(account, null, '  ')}`
+        )
       }
-      await storage.createOrReplaceAccountEntry(accountEntry)
+      try {
+        await storage.createOrReplaceAccountEntry(accountEntry)
+      } catch (e) {
+        console.error('Blew up trying to set account', JSON.stringify(accountEntry, null, '  '), e)
+        throw e
+      }
 
       setCachedRIAccount(accountEntry)
 
@@ -185,11 +194,7 @@ export async function clearAccounts(): Promise<void> {
   }
 }
 
-export async function queryAccountsEntryByRanges(
-  accountStart,
-  accountEnd,
-  maxRecords
-): Promise<WrappedEVMAccount[]> {
+export async function queryAccountsEntryByRanges(accountStart, accountEnd, maxRecords): Promise<WrappedEVMAccount[]> {
   if (ShardeumFlags.UseDBForAccounts === true) {
     const processedResults = []
     const results = await storage.queryAccountsEntryByRanges(accountStart, accountEnd, maxRecords)
@@ -228,14 +233,7 @@ export async function queryAccountsEntryByRanges2(
         accountOffset
       )
     } else {
-      results = await storage.queryAccountsEntryByRanges2(
-        accountStart,
-        accountEnd,
-        tsStart,
-        tsEnd,
-        maxRecords,
-        offset
-      )
+      results = await storage.queryAccountsEntryByRanges2(accountStart, accountEnd, tsStart, tsEnd, maxRecords, offset)
     }
 
     for (const result of results) {
@@ -249,4 +247,8 @@ export async function queryAccountsEntryByRanges2(
     throw Error('not supported here')
     //return accounts
   }
+}
+
+export async function checkDatabaseHealth(): Promise<boolean> {
+  return storage.checkDatabaseHealth()
 }

@@ -1,8 +1,8 @@
-import { AccountType, NetworkAccount, WrappedEVMAccount, InternalAccount } from './shardeumTypes'
+import { AccountType, NetworkAccount, WrappedEVMAccount, InternalAccount, SecureAccount } from './shardeumTypes'
 import { isWrappedEVMAccount, isInternalAccount } from './wrappedEVMAccountFunctions'
 
 import { ShardeumFlags } from './shardeumFlags'
-import * as crypto from '@shardus/crypto-utils'
+import * as crypto from '@shardeum-foundation/lib-crypto-utils'
 
 /**
  * This will correctly get a shardus address from a WrappedEVMAccount account no matter what type it is.
@@ -22,11 +22,7 @@ export function getAccountShardusAddress(account: WrappedEVMAccount | InternalAc
     if (account.accountType === AccountType.ContractCode) {
       //in this case ethAddress is the code hash which is what we want for the key
       //account.codeHash.toString()
-      const shardusAddress = toShardusAddressWithKey(
-        account.contractAddress,
-        account.ethAddress,
-        account.accountType
-      )
+      const shardusAddress = toShardusAddressWithKey(account.contractAddress, account.ethAddress, account.accountType)
       return shardusAddress
     }
     if (
@@ -52,6 +48,8 @@ export function getAccountShardusAddress(account: WrappedEVMAccount | InternalAc
       account.accountType === AccountType.DevAccount
     ) {
       return (account as unknown as NetworkAccount).id
+    } else if (account.accountType === AccountType.SecureAccount) {
+      return (account as unknown as SecureAccount).id.toLowerCase()
     }
   }
 }
@@ -178,6 +176,7 @@ export function toShardusAddressWithKey(
     accountType === AccountType.NetworkAccount ||
     accountType === AccountType.NodeAccount ||
     accountType === AccountType.NodeAccount2 ||
+    accountType === AccountType.SecureAccount ||
     accountType === AccountType.NodeRewardReceipt ||
     accountType === AccountType.DevAccount
   ) {
@@ -223,6 +222,14 @@ export function toShardusAddress(addressStr: string, accountType: AccountType): 
     //change this:0x665eab3be2472e83e3100b4233952a16eed20c76
     //    to this:  665eab3be2472e83e3100b4233952a16eed20c76000000000000000000000000
     return addressStr.slice(2).toLowerCase() + '0'.repeat(24)
+  }
+
+  if (accountType === AccountType.SecureAccount) {
+    if (addressStr.length === 64) {
+      return addressStr.toLowerCase()
+    } else {
+      throw new Error('must pass in a 64 character hex addressStr AccountType.Receipt')
+    }
   }
 
   if (

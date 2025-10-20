@@ -1,4 +1,4 @@
-import { nestedCountersInstance } from '@shardus/core'
+import { nestedCountersInstance } from '@shardeum-foundation/core'
 //import { ShardeumFlags } from '../../shardeum/shardeumFlags'
 import { Migration } from '../types'
 import { shardusConfig } from '../..'
@@ -12,7 +12,6 @@ export const migrate: Migration = async () => {
 
   //this enables the standby list to use a new form of calculation
   shardusConfig.p2p.standbyListFastHash = true
-
 }
 
 //WARNING if you add a new one of these migration files you must add it to the migrations list in

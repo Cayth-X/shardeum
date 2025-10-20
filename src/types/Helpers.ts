@@ -1,16 +1,13 @@
-import { VectorBufferStream, nestedCountersInstance } from '@shardus/core'
-import { AccountType, NodeAccount2 } from '../shardeum/shardeumTypes'
+import { VectorBufferStream, nestedCountersInstance } from '@shardeum-foundation/core'
+import { AccountType, NodeAccount2, SecureAccount } from '../shardeum/shardeumTypes'
 import { BaseAccount } from './BaseAccount'
 import { DevAccount, deserializeDevAccount, serializeDevAccount } from './DevAccount'
 import { NetworkAccount, deserializeNetworkAccount, serializeNetworkAccount } from './NetworkAccount'
 import { NodeAccount, deserializeNodeAccount, serializeNodeAccount } from './NodeAccount'
-import {
-  WrappedEVMAccount,
-  deserializeWrappedEVMAccount,
-  serializeWrappedEVMAccount,
-} from './WrappedEVMAccount'
+import { WrappedEVMAccount, deserializeWrappedEVMAccount, serializeWrappedEVMAccount } from './WrappedEVMAccount'
 import { TypeIdentifierEnum } from './enum/TypeIdentifierEnum'
-import { Utils } from '@shardus/types'
+import { Utils } from '@shardeum-foundation/lib-types'
+import { deserializeSecureAccount, serializeSecureAccount } from './SecureAccount'
 
 export const binarySerializer = <T>(
   data: T,
@@ -44,21 +41,15 @@ export const accountSerializer = <T extends BaseAccount>(data: T): VectorBufferS
       break
     case AccountType.NodeAccount:
       nestedCountersInstance.countEvent('binarySerialize', 'NodeAccount')
-      serializeNodeAccount(
-        serializedPayload,
-        data as unknown as NodeAccount,
-        TypeIdentifierEnum.cNodeAccount,
-        true
-      )
+      serializeNodeAccount(serializedPayload, data as unknown as NodeAccount, TypeIdentifierEnum.cNodeAccount, true)
       break
     case AccountType.NodeAccount2:
       nestedCountersInstance.countEvent('binarySerialize', 'NodeAccount2')
-      serializeNodeAccount(
-        serializedPayload,
-        data as unknown as NodeAccount2,
-        TypeIdentifierEnum.cNodeAccount2,
-        true
-      )
+      serializeNodeAccount(serializedPayload, data as unknown as NodeAccount2, TypeIdentifierEnum.cNodeAccount2, true)
+      break
+    case AccountType.SecureAccount:
+      nestedCountersInstance.countEvent('binarySerialize', 'SecureAccount')
+      serializeSecureAccount(serializedPayload, data as unknown as SecureAccount, true)
       break
     case AccountType.Account:
     case AccountType.ContractCode:
@@ -92,6 +83,9 @@ export const accountDeserializer = <T extends BaseAccount>(data: Buffer): T => {
     case TypeIdentifierEnum.cNodeAccount2:
       nestedCountersInstance.countEvent('binaryDeserialize', 'NodeAccount2')
       return deserializeNodeAccount(payloadStream) as unknown as T
+    case TypeIdentifierEnum.cSecureAccount:
+      nestedCountersInstance.countEvent('binaryDeserialize', 'SecureAccount')
+      return deserializeSecureAccount(payloadStream) as unknown as T
     case TypeIdentifierEnum.cWrappedEVMAccount:
       nestedCountersInstance.countEvent('binaryDeserialize', 'WrappedEVMAccount')
       return deserializeWrappedEVMAccount(payloadStream) as unknown as T

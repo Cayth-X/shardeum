@@ -1,5 +1,5 @@
 import { NetworkAccount } from '../shardeum/shardeumTypes'
-import { Utils } from '@shardus/types'
+import { Utils } from '@shardeum-foundation/lib-types'
 
 export function calculateGasPrice(
   baselineTxFee: string,
@@ -42,48 +42,6 @@ export const replacer = <T, K, V>(
   } else {
     return value as T
   }
-}
-
-/**
- * Check if the test version is equal or newer than the min version
- * @param minimumVersion
- * @param testVersion
- * @returns
- */
-export function isEqualOrNewerVersion(minimumVersion: string, testVersion: string): boolean {
-  if (minimumVersion === testVersion) {
-    return true
-  }
-
-  const minVerParts = minimumVersion.split('.')
-  const testVerParts = testVersion.split('.')
-  /* eslint-disable security/detect-object-injection */
-  for (let i = 0; i < testVerParts.length; i++) {
-    const testV = ~~testVerParts[i] // parse int
-    const minV = ~~minVerParts[i] // parse int
-    if (testV > minV) return true
-    if (testV < minV) return false
-  }
-  /* eslint-enable security/detect-object-injection */
-  return false
-}
-
-/**
- * Check if the test version is equal or older than the max version
- * can also think of this as checking if testVersion is an earlier
- * version than maximumVersion
- * @param maximumVersion
- * @param testVersion
- * @returns
- */
-export function isEqualOrOlderVersion(maximumVersion: string, testVersion: string): boolean {
-  return isEqualOrNewerVersion(testVersion, maximumVersion)
-}
-
-export function isValidVersion(minimumVersion: string, latestVersion: string, testVersion: string): boolean {
-  const equalOrNewer = isEqualOrNewerVersion(minimumVersion, testVersion)
-  const equalOrOlder = isEqualOrOlderVersion(latestVersion, testVersion)
-  return equalOrNewer && equalOrOlder
 }
 
 // From: https://stackoverflow.com/a/19270021
@@ -201,22 +159,21 @@ export function comparePropertiesTypes(A: any, B: any): boolean {
     if (key in A) {
       if (!(key in B)) {
         // Property exists in A but not in B
-        return false;
+        return false
       }
 
       // If both properties are objects (and not null), compare recursively
-      if (typeof A[key] === 'object' && A[key] !== null &&
-              typeof B[key] === 'object' && B[key] !== null) {
+      if (typeof A[key] === 'object' && A[key] !== null && typeof B[key] === 'object' && B[key] !== null) {
         if (!comparePropertiesTypes(A[key], B[key])) {
-          return false;
+          return false
         }
       } else {
         // For non-object properties, check if types are different
         if (typeof A[key] !== typeof B[key]) {
-          return false;
+          return false
         }
       }
     }
   }
-  return true;
+  return true
 }

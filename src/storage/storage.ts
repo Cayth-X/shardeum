@@ -6,7 +6,7 @@ import { ShardeumFlags } from '../shardeum/shardeumFlags'
 import Sqlite3Storage from './sqlite3storage'
 import { isServiceMode } from '..'
 import { Op } from './utils/sqlOpertors'
-import { Utils } from '@shardus/types'
+import { Utils } from '@shardeum-foundation/lib-types'
 
 export interface AccountsEntry {
   accountId: string
@@ -73,8 +73,7 @@ class Storage {
       this.storage._update(table, values, where, opts)
     this._delete = async (table, where, opts): Promise<unknown> => this.storage._delete(table, where, opts)
     this._query = async (query, tableModel): Promise<unknown> => this.storage._rawQuery(query, tableModel) // or queryString, valueArray for non-sequelize
-    this._queryOld = async (query, tableModel): Promise<unknown> =>
-      this.storage._rawQueryOld(query, tableModel) // or queryString, valueArray for non-sequelize
+    this._queryOld = async (query, tableModel): Promise<unknown> => this.storage._rawQueryOld(query, tableModel) // or queryString, valueArray for non-sequelize
 
     this.initialized = true
   }
@@ -187,41 +186,39 @@ class Storage {
     limit: number,
     accountOffset: string
   ): Promise<AccountsEntry[]> {
-    const accountStartNum = Number(accountStart)
-    const accountEndNum = Number(accountEnd)
     limit = Number(limit)
-    const accountOffsetNum = Number(accountOffset)
     tsStart = Number(tsStart)
     tsEnd = Number(tsEnd)
 
-    if (
-      isNaN(accountStartNum) ||
-      isNaN(accountEndNum) ||
-      isNaN(accountOffsetNum) ||
-      isNaN(limit) ||
-      isNaN(tsStart) ||
-      isNaN(tsEnd)
-    ) {
-      throw new Error('arguments should be numbers.')
+    if (accountStart && !/^[0-9a-fA-F]*$/.test(accountStart)) {
+      throw new Error('accountStart should be an empty string or a string with only upper or lower case hex chars.')
     }
-    if (accountEndNum < accountStartNum) {
-      throw new Error('accountEnd must be greater than or equal to accountStart.')
+    if (accountEnd && !/^[0-9a-fA-F]*$/.test(accountEnd)) {
+      throw new Error('accountEnd should be an empty string or a string with only upper or lower case hex chars.')
+    }
+    if (accountOffset && !/^[0-9a-fA-F]*$/.test(accountOffset)) {
+      throw new Error('accountOffset should be an empty string or a string with only upper or lower case hex chars.')
+    }
+
+    if (isNaN(limit) || isNaN(tsStart) || isNaN(tsEnd)) {
+      throw new Error('arguments should be numbers.')
     }
     if (tsStart < 0 || tsEnd < 0 || tsEnd < tsStart) {
       throw new Error('Invalid timestamp range.')
     }
-
-    // Validate limit
     if (limit <= 0) {
       throw new Error('Invalid limit. Must be a positive number')
     }
+
+    const query = `SELECT * FROM accountsEntry WHERE (timestamp, accountId) >= (?, ?) 
+                     AND timestamp < ? 
+                     AND accountId <= ? AND accountId >= ? 
+                     ORDER BY timestamp, accountId  LIMIT ?`
+    const params = [tsStart, accountOffset, tsEnd, accountEnd, accountStart, limit]
+
     this._checkInit()
     try {
-      const query = `SELECT * FROM accountsEntry WHERE (timestamp, accountId) >= (${tsStart}, "${accountOffset}") 
-                      AND timestamp < ${tsEnd} 
-                      AND accountId <= "${accountEnd}" AND accountId >= "${accountStart}" 
-                      ORDER BY timestamp, accountId  LIMIT ${limit}`
-      const result = await this._query(query, [])
+      const result = await this._query(query, params)
       return result
     } catch (e) {
       throw new Error(e)
@@ -311,6 +308,18 @@ class Storage {
       return await this._read(this.storageModels.accountsEntry, null, null)
     } catch (e) {
       throw new Error(e)
+    }
+  }
+
+  async checkDatabaseHealth(): Promise<boolean> {
+    try {
+      this._checkInit()
+      const query = `SELECT 1`
+      const result = await this._query(query, [])
+      return result[0][1] === 1
+    } catch (e) {
+      console.log('checkDatabaseHealth error:', e)
+      return false
     }
   }
 }

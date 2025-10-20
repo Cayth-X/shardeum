@@ -1,9 +1,13 @@
 import { Account } from '@ethereumjs/util'
-import { ShardusTypes } from '@shardus/core'
+import { ShardusTypes } from '@shardeum-foundation/core'
 import { Block } from '@ethereumjs/block'
 import { StakeCert } from '../handlers/queryCertificate'
 import { TxReceipt } from '../vm_v7/types'
 import { AdminCert } from '../handlers/adminCertificate'
+import { SecureAccount, isSecureAccount } from './secureAccounts'
+
+// Reexport for convenience
+export { SecureAccount, isSecureAccount }
 
 export enum AccountType {
   Account = 0, //  EOA or CA
@@ -19,6 +23,7 @@ export enum AccountType {
   StakeReceipt = 10,
   UnstakeReceipt = 11,
   InternalTxReceipt = 12,
+  SecureAccount = 13,
 }
 
 export interface BaseAccount {
@@ -87,9 +92,9 @@ export interface EVMAccountInfo {
 }
 
 export enum InternalTXType {
-  SetGlobalCodeBytes = 0, //Deprecated
+  // Value 0 was previously SetGlobalCodeBytes (removed - deprecated)
   InitNetwork = 1,
-  NodeReward = 2,   //Deprecated
+  NodeReward = 2, //Deprecated
   ChangeConfig = 3,
   ApplyChangeConfig = 4,
   SetCertTime = 5,
@@ -100,6 +105,7 @@ export enum InternalTXType {
   ChangeNetworkParam = 10,
   ApplyNetworkParam = 11,
   Penalty = 12,
+  TransferFromSecureAccount = 13,
 }
 
 export enum DebugTXType {
@@ -128,6 +134,14 @@ export interface InternalTx extends InternalTxBase {
   config?: string // change config
   nominee?: string // Node Account2
   nominator?: string // EVM Account (OperAcc)
+  accountName?: string // TransferFromSecureAccount
+  nonce?: number // TransferFromSecureAccount
+  amount?: string // TransferFromSecureAccount
+  chainId?: string // Chain ID for secure account transfers (hex string)
+  sign: ShardusTypes.Sign | ShardusTypes.Sign[] // Array of signatures for multisig
+}
+
+export interface InternalTxWithSingleSign extends InternalTxBase {
   sign: ShardusTypes.Sign
 }
 
@@ -159,6 +173,7 @@ export interface InitRewardTimes extends InternalTxBase {
   nominee: string
   timestamp: number
   nodeActivatedTime: number
+  txData: NodeInitTxData
   sign: ShardusTypes.Sign
 }
 
@@ -170,22 +185,38 @@ export interface ClaimRewardTX extends InternalTxBase {
   nominee: string
   nominator: string
   timestamp: number
+  cycle: number
   deactivatedNodeId: string
   nodeDeactivatedTime: number
+  txData: NodeRewardTxData
+  sign: ShardusTypes.Sign
+}
+
+export interface NodeRewardTxData {
+  publicKey: string
+  nodeId: string
+  endTime: number
+}
+
+export interface SignedNodeRewardTxData extends NodeRewardTxData {
+  sign: ShardusTypes.Sign
+}
+
+export interface NodeInitTxData {
+  publicKey: string
+  nodeId: string
+  startTime: number
+}
+
+export interface SignedNodeInitTxData extends NodeInitTxData {
   sign: ShardusTypes.Sign
 }
 
 export enum ViolationType {
-  ShardusCoreMaxID = 999,
-  ShardeumMinID = 1000,
-  // 0-999 reserved for shardus core
   LeftNetworkEarly = 1000,
   SyncingTooLong = 1001,
   DoubleVote = 1002,
   NodeRefuted = 1003,
-  //..others tbd
-
-  ShardeumMaxID = 2000
 }
 
 export interface SyncingTimeoutViolationData {
@@ -230,7 +261,7 @@ export interface WrappedAccount {
   // this affects src/index.ts which is being worked on in another branch
   // I don't want to merge this branch until that one is merged
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  data: any //NetworkAccount | NodeAccount2 | WrappedEVMAccount
+  data: any //NetworkAccount | NodeAccount2 | WrappedEVMAccount | SecureAccount
   timestamp: number
   accountCreated?: boolean
 }
@@ -242,11 +273,11 @@ export interface WrappedStates {
 export interface OurAppDefinedData {
   globalMsg: {
     address: string
+    addressHash: string
     value: {
       isInternalTx: boolean
       internalTXType: InternalTXType
       timestamp: number
-      accountData?: WrappedEVMAccount
       from?: string
       change?: {
         cycle: ShardusTypes.Cycle
@@ -255,6 +286,7 @@ export interface OurAppDefinedData {
     }
     when: number
     source: string
+    afterStateHash: string
   }
 }
 
@@ -281,6 +313,7 @@ export interface ReadableReceipt {
   chainId?: string
   reason?: string // Added this to add the evm error reason
   stakeInfo?: StakeInfo
+  secureAccountInfo?: SecureAccountInfo
   isInternalTx?: boolean
   internalTx?: InternalTx
   maxFeePerGas?: string
@@ -288,8 +321,14 @@ export interface ReadableReceipt {
   v?: string
   r?: string
   s?: string
-  penaltyAmount?: bigint,
+  penaltyAmount?: bigint
   rewardedAmount?: bigint
+}
+
+// This is used in the transfer from secure account receipt
+export interface SecureAccountInfo {
+  amount: string
+  accountName: string
 }
 
 // This is used in stake/unstake tx receipt
@@ -312,17 +351,18 @@ export interface NetworkAccount extends BaseAccount {
     cycle: number
     change: Change
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    appData: any
+    appData?: any
   }>
   next: NetworkParameters | object //todo potentially improve this, but will need functional changes
   hash: string
   timestamp: number
+  mode: ShardusTypes.ServerMode
 }
 
 //type guard
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function isNetworkAccount(obj: any): obj is NetworkAccount {
-  return 'current' in obj && 'listOfChanges' in obj && 'next' in obj
+  return obj != null && typeof obj === 'object' && 'current' in obj && 'listOfChanges' in obj && 'next' in obj
 }
 
 export interface NetworkParameters {
@@ -331,7 +371,9 @@ export interface NetworkParameters {
   nodeRewardInterval: number
   nodeRewardAmountUsd: bigint
   nodePenaltyUsd: bigint
+  nodeRewardCap: bigint
   stakeRequiredUsd: bigint
+  restakeCooldown: number
   maintenanceInterval: number
   maintenanceFee: number
   stabilityScaleMul: number
@@ -346,11 +388,25 @@ export interface NetworkParameters {
   }
   txPause: boolean
   certCycleDuration: number
-  slashing: {
-    enableLeftNetworkEarly: boolean
-    enableSyncTimeout: boolean
-    enableNodeRefuted: boolean
+  enableNodeSlashing: boolean
+  qa: {
+    qaTestNumber: number
+    qaTestBoolean: boolean
+    qaTestPercent: number
+    qaTestSemver: string
   }
+  slashing: {
+    enableLeftNetworkEarlySlashing: boolean
+    enableSyncTimeoutSlashing: boolean
+    enableNodeRefutedSlashing: boolean
+    leftNetworkEarlyPenaltyPercent: number
+    syncTimeoutPenaltyPercent: number
+    nodeRefutedPenaltyPercent: number
+  }
+  enableRPCEndpoints: boolean
+  stakeLockTime: number
+  chainID: number
+  smartContractSupport: boolean
 }
 
 export interface NodeAccount2 extends BaseAccount {
@@ -358,19 +414,27 @@ export interface NodeAccount2 extends BaseAccount {
   hash: string
   timestamp: number
   nominator: string | null
-  stakeLock: bigint //amount of coins in stake
+  stakeLock: bigint //amount of coins in
+  stakeTimestamp: number
   reward: bigint
   rewardStartTime: number
   rewardEndTime: number
   penalty: bigint
   nodeAccountStats: NodeAccountStats
   rewarded: boolean
+  rewardRate: bigint
 }
 
 //type guard
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function isNodeAccount2(obj: any): obj is NodeAccount2 {
-  return 'nodeAccountStats' in obj && 'rewardStartTime' in obj && 'rewardEndTime' in obj
+  return (
+    obj != null &&
+    typeof obj === 'object' &&
+    'nodeAccountStats' in obj &&
+    'rewardStartTime' in obj &&
+    'rewardEndTime' in obj
+  )
 }
 
 export interface NodeAccountStats {
@@ -395,6 +459,7 @@ export interface OperatorAccountInfo {
   stake: bigint
   nominee: string
   certExp: number
+  lastStakeTimestamp: number
   operatorStats: OperatorStats
 }
 
@@ -421,6 +486,7 @@ export interface ChangeConfig {
   cycle: ShardusTypes.Cycle
   config: string
   timestamp: number
+  chainId: string
 }
 
 export interface ApplyChangeConfig {
@@ -435,6 +501,7 @@ export interface ChangeNetworkParam {
   cycle: ShardusTypes.Cycle
   config: string
   timestamp: number
+  chainId: string
 }
 
 export interface ApplyNetworkParam {
@@ -445,7 +512,7 @@ export interface ApplyNetworkParam {
 
 // export interface InternalAccount extends NodeAccount, NetworkAccount, DevAccount {}
 
-export type InternalAccount = NodeAccount2 | NetworkAccount | DevAccount
+export type InternalAccount = NodeAccount2 | NetworkAccount | DevAccount | SecureAccount
 
 export interface NodeAccountQueryResponse {
   success: boolean
@@ -469,6 +536,7 @@ export interface NodeInfoAppData {
   latestVersion: string
   operatorCLIVersion: string
   operatorGUIVersion: string
+  appStartupTimestamp: number
 }
 
 export type HexString = string
@@ -478,5 +546,7 @@ export interface AppJoinData {
   version: string
   stakeCert: StakeCert
   adminCert: AdminCert
-  mustUseAdminCert: boolean
+  isAdminCertUnexpired: boolean
 }
+
+export type AccountMap = Map<string, WrappedEVMAccount>

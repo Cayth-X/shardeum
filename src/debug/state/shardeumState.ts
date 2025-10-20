@@ -13,14 +13,7 @@ import {
   bigIntToHex,
 } from '@ethereumjs/util'
 import { RLP } from '@ethereumjs/rlp'
-import {
-  AccountFields,
-  Chain,
-  Common,
-  EVMStateManagerInterface,
-  Hardfork,
-  StorageDump,
-} from '@ethereumjs/common'
+import { AccountFields, Chain, Common, EVMStateManagerInterface, Hardfork, StorageDump } from '@ethereumjs/common'
 import type { StorageRange } from '@ethereumjs/common/src'
 import { OriginalStorageCache } from '../../state/cache/originalStorageCache'
 import { CacheType, AccountCache, StorageCache } from '../../state/cache/index'
@@ -165,8 +158,7 @@ export default class ShardeumState implements EVMStateManagerInterface {
   }
 
   unsetTransactionState(txId: string): void {
-    if (ShardeumFlags.VerboseLogs)
-      console.log('Running unsetTransactionState', this._transactionState.linkedTX)
+    if (ShardeumFlags.VerboseLogs) console.log('Running unsetTransactionState', this._transactionState.linkedTX)
     if (this._transactionState.linkedTX !== txId) {
       if (ShardeumFlags.VerboseLogs) console.log('Unable to unset transaction with different txId')
       // TODO: we should find a way handle this condition
@@ -513,7 +505,7 @@ export default class ShardeumState implements EVMStateManagerInterface {
    * Dumps the RLP-encoded storage values for an `account` specified by `address`.
    * @param address - The address of the `account` to return storage for
    * @returns {Promise<StorageDump>} - The state of the account as an `Object` map.
-   * Keys are are the storage keys, values are the storage values as strings.
+   * Keys are the storage keys, values are the storage values as strings.
    * Both are represented as hex strings without the `0x` prefix.
    */
   async dumpStorage(): Promise<StorageDump> {
@@ -597,9 +589,7 @@ export default class ShardeumState implements EVMStateManagerInterface {
       }
       return returnValue
     }
-    const accountProof: PrefixedHexString[] = (await this._trie.createProof(address.bytes)).map((p) =>
-      bytesToHex(p)
-    )
+    const accountProof: PrefixedHexString[] = (await this._trie.createProof(address.bytes)).map((p) => bytesToHex(p))
     const storageProof: StorageProof[] = []
     const storageTrie = await this._getStorageTrie(address, account)
 

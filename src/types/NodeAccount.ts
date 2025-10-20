@@ -1,8 +1,8 @@
-import { VectorBufferStream } from '@shardus/core'
+import { VectorBufferStream } from '@shardeum-foundation/core'
 import { NodeAccountStats } from '../shardeum/shardeumTypes'
 import { BaseAccount, deserializeBaseAccount, serializeBaseAccount } from './BaseAccount'
 import { TypeIdentifierEnum } from './enum/TypeIdentifierEnum'
-import { Utils } from '@shardus/types'
+import { Utils } from '@shardeum-foundation/lib-types'
 
 const cNodeAccountVersion = 1
 
@@ -12,12 +12,14 @@ export interface NodeAccount extends BaseAccount {
   timestamp: number
   nominator: string | null
   stakeLock: bigint
+  stakeTimestamp: number
   reward: bigint
   rewardStartTime: number
   rewardEndTime: number
   penalty: bigint
   nodeAccountStats: NodeAccountStats
   rewarded: boolean
+  rewardRate: bigint
 }
 
 export function serializeNodeAccount(
@@ -45,6 +47,7 @@ export function serializeNodeAccount(
   }
 
   stream.writeString(obj.stakeLock.toString())
+  stream.writeBigUInt64(BigInt(obj.stakeTimestamp))
   stream.writeString(obj.reward.toString())
   stream.writeBigUInt64(BigInt(obj.rewardStartTime))
   stream.writeBigUInt64(BigInt(obj.rewardEndTime))
@@ -53,6 +56,7 @@ export function serializeNodeAccount(
   stream.writeString(Utils.safeStringify(obj.nodeAccountStats))
 
   stream.writeUInt8(obj.rewarded ? 1 : 0) // Serialize boolean as UInt8
+  stream.writeBigUInt64(obj.rewardRate)
 }
 
 export function deserializeNodeAccount(stream: VectorBufferStream): NodeAccount {
@@ -73,6 +77,7 @@ export function deserializeNodeAccount(stream: VectorBufferStream): NodeAccount 
     nominator = stream.readString()
   }
   const stakeLock = BigInt(stream.readString())
+  const stakeTimestamp = Number(stream.readBigUInt64())
   const reward = BigInt(stream.readString())
   const rewardStartTime = Number(stream.readBigUInt64())
   const rewardEndTime = Number(stream.readBigUInt64())
@@ -81,6 +86,7 @@ export function deserializeNodeAccount(stream: VectorBufferStream): NodeAccount 
   const nodeAccountStats = Utils.safeJsonParse(stream.readString()) as NodeAccountStats
 
   const rewarded = stream.readUInt8() === 1
+  const rewardRate = BigInt(stream.readBigUInt64())
 
   return {
     ...baseAccount,
@@ -89,11 +95,13 @@ export function deserializeNodeAccount(stream: VectorBufferStream): NodeAccount 
     timestamp,
     nominator,
     stakeLock,
+    stakeTimestamp,
     reward,
     rewardStartTime,
     rewardEndTime,
     penalty,
     nodeAccountStats,
     rewarded,
+    rewardRate,
   }
 }

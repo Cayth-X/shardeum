@@ -1,9 +1,8 @@
-import { VectorBufferStream } from '@shardus/core'
+import { ShardusTypes, VectorBufferStream } from '@shardeum-foundation/core'
 import { Change, NetworkParameters } from '../shardeum/shardeumTypes'
 import { BaseAccount, deserializeBaseAccount, serializeBaseAccount } from './BaseAccount'
 import { TypeIdentifierEnum } from './enum/TypeIdentifierEnum'
-import { Utils } from '@shardus/types'
-import { ShardeumFlags } from '../shardeum/shardeumFlags'
+import { Utils } from '@shardeum-foundation/lib-types'
 
 const cNetworkAccountVersion = 1
 
@@ -17,11 +16,12 @@ export interface NetworkAccount extends BaseAccount {
     cycle: number
     change: Change
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    appData: any
+    appData?: any
   }>
   next: NetworkParameters | object
   hash: string
   timestamp: number
+  mode: ShardusTypes.ServerMode
 }
 
 export function serializeNetworkAccount(stream: VectorBufferStream, obj: NetworkAccount, root = false): void {
@@ -43,20 +43,21 @@ export function serializeNetworkAccount(stream: VectorBufferStream, obj: Network
     stream.writeUInt32(changeObj.cycle)
     const changeJson = Utils.safeStringify(changeObj.change)
     stream.writeString(changeJson)
-    const appDataJson = Utils.safeStringify(changeObj.appData)
-    stream.writeString(appDataJson)
+    if (changeObj.appData) {
+      stream.writeUInt8(1)
+      const appDataJson = Utils.safeStringify(changeObj.appData)
+      stream.writeString(appDataJson)
+    } else {
+      stream.writeUInt8(0)
+    }
   }
 
   stream.writeString(obj.hash)
   stream.writeBigUInt64(BigInt(obj.timestamp))
+  stream.writeString(obj.mode)
 }
 
 export function deserializeNetworkAccount(stream: VectorBufferStream): NetworkAccount {
-  if (ShardeumFlags.beta1_11_2) {
-    //Manualy disable this hack after 1.11.2
-  //  return Utils.safeJsonParse(Beta1_11_2NetworkAccountJson) as NetworkAccount
-  }
-
   const version = stream.readUInt8()
   if (version > cNetworkAccountVersion) {
     throw new Error('NetworkAccount version mismatch')
@@ -73,12 +74,19 @@ export function deserializeNetworkAccount(stream: VectorBufferStream): NetworkAc
   for (let i = 0; i < changesCount; i++) {
     const cycle = stream.readUInt32()
     const change = Utils.safeJsonParse(stream.readString()) as Change
-    const appData = Utils.safeJsonParse(stream.readString())
-    listOfChanges.push({ cycle, change, appData })
+
+    const isAppDataPresent = stream.readUInt8() === 1
+    if (isAppDataPresent) {
+      const appData = Utils.safeJsonParse(stream.readString())
+      listOfChanges.push({ cycle, change, appData })
+    } else {
+      listOfChanges.push({ cycle, change })
+    }
   }
 
   const hash = stream.readString()
   const timestamp = Number(stream.readBigUInt64())
+  const mode = stream.readString() as ShardusTypes.ServerMode
 
   return {
     ...baseAccount,
@@ -88,5 +96,6 @@ export function deserializeNetworkAccount(stream: VectorBufferStream): NetworkAc
     next,
     hash,
     timestamp,
+    mode,
   }
 }

@@ -13,6 +13,7 @@ import {
   toBytes,
   hexToBytes,
   isHexString,
+  KECCAK256_NULL_S,
 } from '@ethereumjs/util'
 import {
   AccessListEIP2930Transaction,
@@ -27,7 +28,7 @@ import { RunTxResult } from './vm_v7'
 // import { EVM as EthereumVirtualMachine, getActivePrecompiles } from '@ethereumjs/evm'
 import { EVM as EthereumVirtualMachine } from './evm_v2'
 import { EVMResult } from './evm_v2/types'
-import got, { Response as GotResponse } from 'got'
+import { Response as GotResponse } from 'got'
 import 'dotenv/config'
 import { ShardeumState, TransactionState } from './state'
 import {
@@ -37,8 +38,8 @@ import {
   DebugComplete,
   Shardus,
   DevSecurityLevel,
-} from '@shardus/core'
-import { ContractByteWrite, WarmupStats } from './state/transactionState'
+} from '@shardeum-foundation/core'
+import { ContractByteWrite, WarmupStats, RunType } from './state/transactionState'
 import { version, devDependencies, dependencies } from '../package.json'
 import {
   AccountType,
@@ -58,13 +59,19 @@ import {
   NetworkAccount,
   NodeAccount2,
   NodeInfoAppData,
+  NodeInitTxData,
   NodeRefutedViolationData,
+  NodeRewardTxData,
   OperatorAccountInfo,
+  OperatorStats,
   OurAppDefinedData,
   PenaltyTX,
   ReadableReceipt,
+  SecureAccountInfo,
   SetCertTime,
   ShardeumBlockOverride,
+  SignedNodeInitTxData,
+  SignedNodeRewardTxData,
   StakeCoinsTX,
   StakeInfo,
   SyncingTimeoutViolationData,
@@ -76,13 +83,9 @@ import {
 import { getAccountShardusAddress, toShardusAddress, toShardusAddressWithKey } from './shardeum/evmAddress'
 import { FilePaths, ShardeumFlags, updateServicePoints, updateShardeumFlag } from './shardeum/shardeumFlags'
 import * as WrappedEVMAccountFunctions from './shardeum/wrappedEVMAccountFunctions'
-import {
-  fixDeserializedWrappedEVMAccount,
-  predictContractAddressDirect,
-} from './shardeum/wrappedEVMAccountFunctions'
+import { fixDeserializedWrappedEVMAccount, predictContractAddressDirect } from './shardeum/wrappedEVMAccountFunctions'
 import {
   emptyCodeHash,
-  isEqualOrNewerVersion,
   replacer,
   fixBigIntLiteralsToBigInt,
   sleep,
@@ -90,7 +93,6 @@ import {
   _base16BNParser,
   _readableSHM,
   scaleByStabilityFactor,
-  isEqualOrOlderVersion,
   debug_map_replacer,
   operatorCLIVersion,
   operatorGUIVersion,
@@ -101,21 +103,22 @@ import {
   findMajorityResult,
   generateTxId,
   isWithinRange,
-  isValidVersion,
   getTxSenderAddress,
   isInSenderCache,
   removeTxFromSenderCache,
   isStakingEVMTx,
   convertBigIntsToHex,
 } from './utils'
+
+import { meetsMinimumVersion, isWithinMaximumVersion, VersionValidationResult } from '@shardeum-foundation/core'
 import config, { Config } from './config'
 import Wallet from 'ethereumjs-wallet'
 import { Block } from '@ethereumjs/block'
 import { ShardeumBlock } from './block/blockchain'
 import * as AccountsStorage from './storage/accountStorage'
 import { sync, validateTransaction, validateTxnFields } from './setup'
-import { applySetCertTimeTx, injectSetCertTimeTx, getCertCycleDuration } from './tx/setCertTime'
-import { applyClaimRewardTx, injectClaimRewardTxWithRetry } from './tx/claimReward'
+import { applySetCertTimeTx, injectSetCertTimeTx, getCertCycleDuration, isSetCertTimeTx } from './tx/setCertTime'
+import { applyClaimRewardTx, injectClaimRewardTx } from './tx/claimReward'
 import { Request, Response } from 'express'
 import {
   CertSignaturesResult,
@@ -128,36 +131,67 @@ import {
 } from './handlers/queryCertificate'
 import * as InitRewardTimesTx from './tx/initRewardTimes'
 import * as PenaltyTx from './tx/penalty/transaction'
-import { isDebugTx, isInternalTx, crypto, getInjectedOrGeneratedTimestamp } from './setup/helpers'
+import {
+  isDebugTx,
+  isDestLimitTx,
+  isInternalTx,
+  crypto,
+  getInjectedOrGeneratedTimestamp,
+  verifyMultiSigs,
+  verify,
+} from './setup/helpers'
 import { onActiveVersionChange } from './versioning'
-import { shardusFactory } from '@shardus/core'
+import { shardusFactory } from '@shardeum-foundation/core'
 import { unsafeGetClientIp } from './utils/requests'
 import { initialNetworkParamters } from './shardeum/initialNetworkParameters'
 import { oneSHM, networkAccount, ONE_SECOND } from './shardeum/shardeumConstants'
 import { applyPenaltyTX, clearOldPenaltyTxs } from './tx/penalty/transaction'
-import { getFinalArchiverList, setupArchiverDiscovery } from '@shardus/archiver-discovery'
-import { Archiver } from '@shardus/archiver-discovery/dist/src/types'
-import axios from 'axios'
+import { getFinalArchiverList, setupArchiverDiscovery } from '@shardeum-foundation/lib-archiver-discovery'
+import { Archiver } from '@shardeum-foundation/lib-archiver-discovery/dist/src/types'
 //import blockedAt from 'blocked-at'
 //import { v4 as uuidv4 } from 'uuid'
 import { RunState } from './evm_v2/interpreter'
 import { VM } from './vm_v7/vm'
 import rfdc = require('rfdc')
 import { AdminCert, PutAdminCertResult, putAdminCertificateHandler } from './handlers/adminCertificate'
-import { P2P } from '@shardus/types'
+import { P2P } from '@shardeum-foundation/lib-types'
 import { getExternalApiMiddleware } from './middleware/externalApiMiddleware'
 import { AccountsEntry } from './storage/storage'
 import { getCachedRIAccount, setCachedRIAccount } from './storage/riAccountsCache'
 import { isLowStake } from './tx/penalty/penaltyFunctions'
 import { accountDeserializer, accountSerializer } from './types/Helpers'
 import { runWithContextAsync } from './utils/RequestContext'
-import { Utils } from '@shardus/types'
-import { verifyStakeTx, verifyUnstakeTx } from './tx/staking/verifyStake'
+import { Utils } from '@shardeum-foundation/lib-types'
+import { SafeBalance } from './utils/safeMath'
+import { isRestakingAllowed, isStakeUnlocked, verifyStakeTx, verifyUnstakeTx } from './tx/staking/verifyStake'
+import { AJVSchemaEnum } from './types/enum/AJVSchemaEnum'
+import { filterObjectByWhitelistedProps, initAjvSchemas, verifyPayload } from './types/ajv/Helpers'
+import { Sign, ServerMode } from '@shardeum-foundation/core/dist/shardus/shardus-types'
+
+import { safeStringify } from '@shardeum-foundation/lib-types/build/src/utils/functions/stringify'
+import { initializeSerialization } from './utils/serialization/SchemaHelpers'
+import { getAccountData } from './utils/account'
+import {
+  crack as crackTransferFromSecureAccount,
+  apply as applyTransferFromSecureAccount,
+  verify as verifyTransferFromSecureAccount,
+  secureAccountDataMap,
+} from './shardeum/secureAccounts'
+import * as TicketManager from './setup/ticket-manager'
+import { getHeapStatistics } from 'v8'
+import { OpaqueTransaction } from '@shardeum-foundation/core/dist/shardus/shardus-types'
+import { TicketTypes, doesTransactionSenderHaveTicketType } from './setup/ticket-manager'
+import { buildFetchNetworkAccountFromArchiver } from './shardeum/services/networkAccountService'
+import { customGot } from './utils/customHttpFunctions'
+import { logEnvSetup } from './setup/environment'
+import { fireAndForget } from './utils/promises'
 
 let latestBlock = 0
 export const blocks: BlockMap = {}
 export const blocksByHash: { [hash: string]: number } = {}
 export const readableBlocks: { [blockNumber: number | string]: ShardeumBlockOverride } = {}
+const DAO_HARDFORK_START_BLOCK = 1920000
+const DAO_HARDFORK_END_BLOCK = 1920009
 
 //Cache network account
 let cachedNetworkAccount = null
@@ -168,7 +202,7 @@ export let genesisAccounts: string[] = []
 // Two global variables: at the top of utils/versions.ts
 // Where to call this function: After shradus factory line 146 console.logs ke pehle
 // Add a console log to log out to fetched versions
-// “getNodeInfoAppData()”
+// "getNodeInfoAppData()"
 
 const ERC20_BALANCEOF_CODE = '0x70a08231'
 
@@ -185,6 +219,7 @@ export let logFlags = {
   important_as_fatal: true,
   shardedCache: false,
   aalg: false,
+  debug: false,
 }
 
 // Read the CLI and GUI versions and save them in memory
@@ -255,7 +290,9 @@ let debugTotalServicePointRequests = 0
 //latest value from isReadyToJoin function call
 let isReadyToJoinLatestValue = false
 //used only for when the nework is...
-let mustUseAdminCert = false
+let isAdminCertUnexpired = false
+
+let appStartupTimestamp = 0
 
 /**
  * Allows us to attempt to spend points.  We have ShardeumFlags.ServicePointsPerSecond
@@ -399,11 +436,17 @@ function createAndRecordBlock(blockNumber: number, timestamp: number): Block {
 
 function createBlock(timestamp: number, blockNumber: number): Block {
   const timestampInSecond = timestamp ? Math.round(timestamp / 1000) : Math.round(shardeumGetTime() / 1000)
-  const blockData = {
+  const blockData: any = {
     header: { number: blockNumber, timestamp: timestampInSecond },
     transactions: [],
     uncleHeaders: [],
   }
+
+  // Handle DAO hard fork blocks (1920000-1920009) - require specific extraData for mainnet compatibility
+  if (blockNumber >= DAO_HARDFORK_START_BLOCK && blockNumber <= DAO_HARDFORK_END_BLOCK) {
+    blockData.header.extraData = '0x' + Buffer.from('dao-hard-fork', 'utf8').toString('hex')
+  }
+
   const block = Block.fromBlockData(blockData, { common: evmCommon })
   return block
 }
@@ -412,18 +455,23 @@ export function setGenesisAccounts(accounts = []): void {
   genesisAccounts = accounts
 }
 
-
-function getShardusDependenciesVersions(){
-  const isShardus = ([key, value] ) => key.startsWith('@shardus')
+// eslint-disable-next-line @typescript-eslint/explicit-function-return-type
+function getShardusDependenciesVersions() {
+  // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
+  const isShardus = ([key, value]) => key.startsWith('@shardeum-foundation')
 
   if (shardusDependenciesVersions === null) {
     shardusDependenciesVersions = {}
-    Object.entries(dependencies).filter(isShardus).forEach(([key, value]) => {
-      shardusDependenciesVersions[key] = { version: value, isDevDependency: false }
-    })
-    Object.entries(devDependencies).filter(isShardus).forEach(([key, value]) => {
-      shardusDependenciesVersions[key] = { version: value, isDevDependency: true }
-    })
+    Object.entries(dependencies)
+      .filter(isShardus)
+      .forEach(([key, value]) => {
+        shardusDependenciesVersions[key] = { version: value, isDevDependency: false }
+      })
+    Object.entries(devDependencies)
+      .filter(isShardus)
+      .forEach(([key, value]) => {
+        shardusDependenciesVersions[key] = { version: value, isDevDependency: true }
+      })
   }
   return shardusDependenciesVersions
 }
@@ -450,7 +498,7 @@ const appliedTxs = {} //this appears to be unused. will it still be unused if we
 const shardusTxIdToEthTxId = {} //this appears to only support appliedTxs
 
 //In debug mode the default value is 100 SHM.  This is needed for certain load test operations
-const defaultBalance = isDebugMode() ? oneSHM * BigInt(100) : BigInt(0)
+const defaultBalance = BigInt(0)
 
 // TODO move this to a db table
 // const transactionFailHashMap: any = {}
@@ -487,14 +535,16 @@ let debugAppdata: Map<string, unknown>
 async function initEVMSingletons(): Promise<void> {
   const chainIDBN = BigInt(ShardeumFlags.ChainID)
 
-  // setting up only to 'istanbul' hardfork for now
+  // setting up to 'cancun' hardfork
   // https://github.com/ethereumjs/ethereumjs-monorepo/blob/master/packages/common/src/chains/mainnet.json
-  evmCommon = new Common({ chain: 'mainnet', hardfork: Hardfork.Istanbul, eips: [3855] })
-
+  evmCommon = Common.custom(
+    { chainId: ShardeumFlags.ChainID, networkId: ShardeumFlags.ChainID, name: 'shardeum' },
+    { baseChain: 'mainnet', hardfork: Hardfork.Cancun, eips: [3855, 5656, 1153] }
+  )
   //hack override this function.  perhaps a nice thing would be to use forCustomChain to create a custom common object
-  evmCommon.chainId = (): bigint => {
-    return BigInt(chainIDBN.toString(10))
-  }
+  // evmCommon.chainId = (): bigint => {
+  //   return BigInt(chainIDBN.toString(10))
+  // }
 
   //let shardeumStateManager = new ShardeumState({ common }) //as StateManager
 
@@ -514,7 +564,7 @@ async function initEVMSingletons(): Promise<void> {
         evm: customEVM,
         // blockchain: shardeumBlock,
       })
-    } finally{
+    } finally {
       customEVM.cleanUp()
     }
   } else {
@@ -540,6 +590,8 @@ async function initEVMSingletons(): Promise<void> {
 }
 
 initEVMSingletons()
+initAjvSchemas()
+initializeSerialization()
 
 /***
  *     ######     ###    ##       ##       ########     ###     ######  ##    ##  ######
@@ -803,7 +855,7 @@ async function tryGetRemoteAccountCB(
   return fixedEVMAccount
 }
 
-function getStakeTxBlobFromEVMTx(
+export function getStakeTxBlobFromEVMTx(
   transaction: Transaction[TransactionType.Legacy] | Transaction[TransactionType.AccessListEIP2930]
 ): unknown {
   const stakeTxString = toAscii(bytesToHex(transaction.data))
@@ -852,9 +904,7 @@ async function createAccount(
   return wrappedEVMAccount
 }
 
-function getTransactionObj(
-  tx
-): Transaction[TransactionType.Legacy] | Transaction[TransactionType.AccessListEIP2930] {
+function getTransactionObj(tx): Transaction[TransactionType.Legacy] | Transaction[TransactionType.AccessListEIP2930] {
   if (!tx.raw) throw Error('fail')
   let transactionObj
   const serializedInput = toBytes(tx.raw)
@@ -865,8 +915,7 @@ function getTransactionObj(
   }
   if (!transactionObj) {
     try {
-      transactionObj =
-        TransactionFactory.fromSerializedData<TransactionType.AccessListEIP2930>(serializedInput)
+      transactionObj = TransactionFactory.fromSerializedData<TransactionType.AccessListEIP2930>(serializedInput)
     } catch (e) {
       if (ShardeumFlags.VerboseLogs) console.log('Unable to get transaction obj', e)
     }
@@ -877,12 +926,12 @@ function getTransactionObj(
   } else throw Error('tx obj fail')
 }
 
-async function getReadableAccountInfo(account: WrappedEVMAccount): Promise<{
+export async function getReadableAccountInfo(account: WrappedEVMAccount): Promise<{
   nonce: string
   balance: string
   storageRoot: string
   codeHash: string
-  operatorAccountInfo: unknown
+  operatorAccountInfo: OperatorStats
 }> {
   try {
     //todo this code needs additional support for account type contract storage or contract code
@@ -964,7 +1013,8 @@ function getCallTXState(): ShardeumState {
     },
     txId,
     undefined,
-    undefined
+    undefined,
+    RunType.Call
   )
   shardeumState.setTransactionState(transactionState)
   return shardeumState
@@ -987,7 +1037,8 @@ function getPreRunTXState(txId: string): ShardeumState {
     },
     txId,
     undefined,
-    undefined
+    undefined,
+    RunType.PreRun
   )
   shardeumState.setTransactionState(transactionState)
   return shardeumState
@@ -1011,7 +1062,8 @@ export function getApplyTXState(txId: string): ShardeumState {
       },
       txId,
       undefined,
-      undefined
+      undefined,
+      RunType.Apply
     )
     shardeumState.setTransactionState(transactionState)
     shardeumStateTXMap.set(txId, shardeumState)
@@ -1026,8 +1078,8 @@ export function getApplyTXState(txId: string): ShardeumState {
  * @param txId
  * @param context must be a non format string to avoid counter spam
  */
-function deleteApplyTXState(txId: string, context:string): void {
-  if(shardeumStateTXMap.has(txId)){
+function deleteApplyTXState(txId: string, context: string): void {
+  if (shardeumStateTXMap.has(txId)) {
     nestedCountersInstance.countEvent('shardeum', `deleteApplyTXState ${context}`)
     shardeumStateTXMap.delete(txId)
   }
@@ -1048,7 +1100,7 @@ async function _internalHackPostWithResp(url: string, body): Promise<GotResponse
   const normalized = _normalizeUrl(url)
 
   try {
-    const res = await got.post(normalized, {
+    const res = await customGot().post(normalized, {
       timeout: {
         request: ShardeumFlags.shardeumTimeout,
       },
@@ -1066,8 +1118,7 @@ async function _internalHackPostWithResp(url: string, body): Promise<GotResponse
 
 function logAccessList(message: string, appData): void {
   if (appData != null && appData.accessList != null) {
-    if (ShardeumFlags.VerboseLogs)
-      console.log(`access list for ${message} ${Utils.safeStringify(appData.accessList)}`)
+    if (ShardeumFlags.VerboseLogs) console.log(`access list for ${message} ${Utils.safeStringify(appData.accessList)}`)
   }
 }
 
@@ -1125,21 +1176,23 @@ const configShardusEndpoints = (): void => {
       // }
       if (Number.isNaN(Number(req.query.points as string))) {
         /* prettier-ignore */ if (logFlags.error) console.log(`Invalid input debug-points number`)
-        return res.json({ error: `Invalid input debug-points number` })
+        res.json({ error: `Invalid input debug-points number` })
+        return
       }
       const points = Number(req.query.points ?? ShardeumFlags.ServicePoints['debug-points'])
       if (trySpendServicePoints(points, null, 'debug-points') === false) {
-        return res.json({ error: 'node busy', points, servicePointSpendHistory, debugLastTotalServicePoints })
+        res.json({ error: 'node busy', points, servicePointSpendHistory, debugLastTotalServicePoints })
+        return
       }
 
-      return res.json(
+      res.json(
         `spent points: ${points} total:${debugLastTotalServicePoints}  ${Utils.safeStringify(
           servicePointSpendHistory
         )} `
       )
     } catch (error) {
       /* prettier-ignore */ if (logFlags.error) console.error('Error in debug-points endpoint:', error)
-      return res.json({ error: error.message})
+      res.json({ error: error.message })
     }
   })
 
@@ -1164,42 +1217,56 @@ const configShardusEndpoints = (): void => {
       debugTotalServicePointRequests = 0
       debugServicePointSpendersByType.clear()
       debugServicePointsByType.clear()
-      return res.json(`point spenders cleared. totalSpendActions: ${totalSpends} `)
+      res.json(`point spenders cleared. totalSpendActions: ${totalSpends} `)
     } catch (error) {
       /* prettier-ignore */ if (logFlags.error) console.error('Error in debug-point-spenders-clear endpoint:', error)
-      return res.json({ error: error.message })
+      res.json({ error: error.message })
     }
   })
 
   shardus.registerExternalGet('debug-shardus-dependencies', debugMiddlewareLow, async (req, res) => {
-    return res.json(getShardusDependenciesVersions())
+    res.json(getShardusDependenciesVersions())
   })
 
   shardus.registerExternalPost('inject', externalApiMiddleware, async (req, res) => {
     try {
       const tx = req.body
-      // if timestamp is a float, round it down to nearest millisecond
-      if (tx.timestamp && typeof tx.timestamp === 'number') {
-        tx.timestamp = Math.floor(tx.timestamp)
+      const errors = verifyPayload(AJVSchemaEnum.InjectTxReq, tx)
+      if (errors !== null) {
+        nestedCountersInstance.countEvent('external', 'ajv-failed-query-certificate')
+        res.json({
+          success: false,
+          reason: 'Invalid request body',
+          details: isDebugMode() ? errors : null,
+          status: 400,
+        })
+        return
       }
+      // if timestamp is a float, round it down to nearest millisecond
+      tx.timestamp = Math.floor(tx.timestamp)
       const appData = null
       const id = shardus.getNodeId()
       const isInRotationBonds = shardus.isNodeInRotationBounds(id)
       if (isInRotationBonds) {
-        return res.json({
+        res.json({
           success: false,
           reason: `Node is too close to rotation edges. Inject to another node`,
           status: 500,
         })
+        return
       }
-      await handleInject(tx, appData, res)
+
+      // Find IP of request sender
+      const ipAddress: string | undefined = req.ip || req.socket.remoteAddress
+
+      await handleInject(tx, appData, res, ipAddress)
     } catch (error) {
       /* prettier-ignore */ if (logFlags.error) console.error('Error in inject endpoint:', error)
-      return res.json({ error: 'Internal Server Error' })
+      res.json({ error: 'Internal Server Error' })
     }
   })
 
-  async function handleInject(tx, appData, res): Promise<void> {
+  async function handleInject(tx, appData, res, ipAddress?: string): Promise<void> {
     if (ShardeumFlags.VerboseLogs) console.log('Transaction injected:', new Date(), tx)
 
     const nodeId = shardus.getNodeId()
@@ -1243,6 +1310,11 @@ const configShardusEndpoints = (): void => {
           status: 500,
         })
         return
+      }
+
+      // Incremeant counter for this IP
+      if (shardusConfig.debug.verboseNestedCounters && ipAddress) {
+        nestedCountersInstance.countEvent('shardeum', `txInjected from ${ipAddress}`)
       }
 
       numActiveNodes = shardus.getNumActiveNodes()
@@ -1299,22 +1371,31 @@ const configShardusEndpoints = (): void => {
   }
 
   shardus.registerExternalPost('inject-with-warmup', externalApiMiddleware, async (req, res) => {
+    if (!AccountsStorage.cachedNetworkAccount.current.smartContractSupport) {
+      res.json({ result: null, error: 'Smart contracts are not supported' })
+      return
+    }
+
     try {
       const id = shardus.getNodeId()
       const isInRotationBonds = shardus.isNodeInRotationBounds(id)
       if (isInRotationBonds) {
-        return res.json({
+        res.json({
           success: false,
           reason: `Node is too close to rotation edges. Inject to another node`,
           status: 500,
         })
+        return
       }
       const { tx, warmupList } = req.body
       let appData = null
       if (warmupList != null) {
         appData = { warmupList }
       }
-      await handleInject(tx, appData, res)
+
+      // Find IP of request sender
+      const ipAddress: string | undefined = req.ip || req.socket.remoteAddress
+      await handleInject(tx, appData, res, ipAddress)
     } catch (err) {
       if (ShardeumFlags.VerboseLogs) console.log('Failed to inject tx: ', err)
       try {
@@ -1332,7 +1413,7 @@ const configShardusEndpoints = (): void => {
   shardus.registerExternalGet('eth_blockNumber', externalApiMiddleware, async (req, res) => {
     try {
       if (ShardeumFlags.VerboseLogs) console.log('Req: eth_blockNumber')
-      return res.json({ blockNumber: latestBlock ? '0x' + latestBlock.toString(16) : '0x0' })
+      res.json({ blockNumber: latestBlock ? '0x' + latestBlock.toString(16) : '0x0' })
     } catch (err) {
       if (ShardeumFlags.VerboseLogs) console.log('Failed to retrieve eth_blockNumber: ', err)
       res.status(500).json({ error: 'Failed to retrieve eth_blockNumber' })
@@ -1345,70 +1426,72 @@ const configShardusEndpoints = (): void => {
       const parseBlockNumber = (block: string | null, defaultValue?: number): number => {
         if (block === null) {
           if (defaultValue !== undefined) {
-            return defaultValue;
+            return defaultValue
           }
-          throw new Error('missing');
+          throw new Error('missing')
         }
-        const num = parseInt(block, 10);
+        const num = parseInt(block, 10)
         if (isNaN(num) || num < 0) {
-          throw new Error('invalid');
+          throw new Error('invalid')
         }
-        return num;
-      };
-  
+        return num
+      }
+
       // Safely assign fromBlock using an IIFE to handle the throw within an expression context
-      let fromBlock: number = req.query.fromBlock ? parseBlockNumber(req.query.fromBlock as string) : (() => { throw new Error('Missing fromBlock'); })();
-      let toBlock: number = req.query.toBlock ? parseBlockNumber(req.query.toBlock as string, latestBlock) : latestBlock;
-  
+      // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
+      let fromBlock: number = req.query.fromBlock
+        ? parseBlockNumber(req.query.fromBlock as string)
+        : ((): any => {
+            throw new Error('Missing fromBlock')
+          })()
+      let toBlock: number = req.query.toBlock ? parseBlockNumber(req.query.toBlock as string, latestBlock) : latestBlock
+
       // Ensure fromBlock is not set to a negative value
       // Adjust fromBlock to within the allowed range if it's too old
       if (fromBlock < latestBlock - ShardeumFlags.maxNumberOfOldBlocks) {
         // Calculate the minimum allowable fromBlock based on configuration
-        const minAllowedBlock = latestBlock - ShardeumFlags.maxNumberOfOldBlocks + 1;
+        const minAllowedBlock = latestBlock - ShardeumFlags.maxNumberOfOldBlocks + 1
 
         // Ensure fromBlock is not set to a negative value if minAllowedBlock calculation is negative
-        fromBlock = Math.max(minAllowedBlock, 0);
-        toBlock = latestBlock;
+        fromBlock = Math.max(minAllowedBlock, 0)
+        toBlock = latestBlock
       }
 
-  
       // Cap toBlock at latestBlock
       if (toBlock > latestBlock) {
-        toBlock = latestBlock;
-      }
-  
-      // Validate block range
-      if (fromBlock > toBlock) {
-        return res.status(400).json({ error: 'fromBlock cannot be greater than toBlock' });
-      }
-  
-      // Assuming readableBlocks is an array of objects with a 'hash' property
-      const blockHashes = [];
-      for (let i = fromBlock; i <= toBlock; i++) {
-          const block = readableBlocks[i];
-          if (block !== null && block !== undefined) {
-              blockHashes.push(block.hash);
-          }
+        toBlock = latestBlock
       }
 
-  
-      return res.json({ blockHashes, fromBlock, toBlock });
-  
+      // Validate block range
+      if (fromBlock > toBlock) {
+        res.status(400).json({ error: 'fromBlock cannot be greater than toBlock' })
+        return
+      }
+
+      // Assuming readableBlocks is an array of objects with a 'hash' property
+      const blockHashes = []
+      for (let i = fromBlock; i <= toBlock; i++) {
+        const block = readableBlocks[i]
+        if (block !== null && block !== undefined) {
+          blockHashes.push(block.hash)
+        }
+      }
+
+      res.json({ blockHashes, fromBlock, toBlock })
     } catch (error) {
-      console.error('Failed to process eth_getBlockHashes:', error.message);
-  
+      console.error('Failed to process eth_getBlockHashes:', error.message)
+
       const errorMessages: { [key: string]: string } = {
         missing: 'Missing required parameter',
-        invalid: 'Parameter must be a non-negative integer'
-      };
-  
-      return res.status(500).json({
+        invalid: 'Parameter must be a non-negative integer',
+      }
+
+      res.status(500).json({
         success: false,
-        error: errorMessages[error.message] || 'Internal server error while processing block hashes'
-      });
+        error: errorMessages[error.message] || 'Internal server error while processing block hashes',
+      })
     }
-  });
-  
+  })
 
   shardus.registerExternalGet('eth_getBlockByNumber', externalApiMiddleware, async (req, res) => {
     try {
@@ -1418,22 +1501,25 @@ const configShardusEndpoints = (): void => {
       const id = shardus.getNodeId()
       const isInRotationBonds = shardus.isNodeInRotationBounds(id)
       if (isInRotationBonds) {
-        return res.json({ error: 'node close to rotation edges' })
+        res.json({ error: 'node close to rotation edges' })
+        return
       }
       if (blockNumberParam === 'latest' || blockNumberParam === 'earliest') {
         blockNumber = blockNumberParam
       } else {
         blockNumber = parseInt(blockNumberParam)
         if (Number.isNaN(blockNumber) || blockNumber < 0) {
-          return res.json({ error: 'Invalid block number' })
+          res.json({ error: 'Invalid block number' })
+          return
         }
       }
       if (ShardeumFlags.VerboseLogs) console.log('Req: eth_getBlockByNumber', blockNumber, latestBlock)
       if (blockNumber === 'latest') blockNumber = latestBlock
       if (blockNumber === 'earliest') {
-        return res.json({ block: readableBlocks[Object.keys(readableBlocks)[0]] }) // eslint-disable-line security/detect-object-injection
+        res.json({ block: readableBlocks[Object.keys(readableBlocks)[0]] }) // eslint-disable-line security/detect-object-injection
+        return
       }
-      return res.json({ block: readableBlocks[blockNumber] }) // eslint-disable-line security/detect-object-injection
+      res.json({ block: readableBlocks[blockNumber] }) // eslint-disable-line security/detect-object-injection
     } catch (err) {
       if (ShardeumFlags.VerboseLogs) console.log('Failed to retrieve eth_getBlockByNumber: ', err)
       res.status(500).json({ error: 'Failed to retrieve eth_getBlockByNumber' })
@@ -1445,11 +1531,13 @@ const configShardusEndpoints = (): void => {
       /* eslint-disable security/detect-object-injection */
       let blockHash = req.query.blockHash as string
       if (blockHash === 'latest') blockHash = readableBlocks[latestBlock].hash
-      else if (blockHash.length !== 66 || !isHexString(blockHash))
-        return res.json({ error: 'Invalid block hash' })
+      else if (blockHash.length !== 66 || !isHexString(blockHash)) {
+        res.json({ error: 'Invalid block hash' })
+        return
+      }
       if (ShardeumFlags.VerboseLogs) console.log('Req: eth_getBlockByHash', blockHash)
       const blockNumber = blocksByHash[blockHash]
-      return res.json({ block: readableBlocks[blockNumber] })
+      res.json({ block: readableBlocks[blockNumber] })
       /* eslint-enable security/detect-object-injection */
     } catch (err) {
       if (ShardeumFlags.VerboseLogs) console.log('Failed to retrieve eth_getBlockByHash: ', err)
@@ -1462,10 +1550,86 @@ const configShardusEndpoints = (): void => {
       const stakeRequiredUsd = AccountsStorage.cachedNetworkAccount.current.stakeRequiredUsd
       const stakeRequired = scaleByStabilityFactor(stakeRequiredUsd, AccountsStorage.cachedNetworkAccount)
       if (ShardeumFlags.VerboseLogs) console.log('Req: stake requirement', _readableSHM(stakeRequired))
-      return res.json(Utils.safeJsonParse(Utils.safeStringify({ stakeRequired, stakeRequiredUsd })))
+
+      const response = {
+        stakeRequired: {
+          dataType: 'bi',
+          value: stakeRequired.toString(16).padStart(16, '0'),
+        },
+        stakeRequiredUsd: {
+          dataType: 'bi',
+          value: stakeRequiredUsd.toString(16).padStart(16, '0'),
+        },
+      }
+
+      const errors = verifyPayload(AJVSchemaEnum.StakeResp, response)
+
+      if (errors) {
+        nestedCountersInstance.countEvent('external', 'ajv-failed-stake-response')
+        res.status(500).json({ error: 'Internal server error' })
+        return
+      }
+      res.json(response)
     } catch (e) {
       if (ShardeumFlags.VerboseLogs) console.log(`Error /stake`, e)
-      return res.status(500).send(e.message)
+      res.status(500).send(e.message)
+    }
+  })
+
+  shardus.registerExternalGet('canUnstake/:nominee/:nominator', externalApiMiddleware, async (req, res) => {
+    if (
+      trySpendServicePoints(ShardeumFlags.ServicePoints['canUnstake/:nominee/:nominator'], req, 'canUnstake') === false
+    ) {
+      res.json({ error: 'node busy' })
+      return
+    }
+
+    try {
+      const nominator = await getAccountData(shardus, req.params['nominator'], { query: {} })
+      const nominatee = await getAccountData(shardus, req.params['nominee'], { query: { type: 9 } })
+      if (
+        nominatee == null ||
+        nominator == null ||
+        nominator.account == null ||
+        nominatee.account == null ||
+        nominatee.account.data == null
+      ) {
+        res.json({ error: 'account not found' })
+        return
+      }
+      const stakeUnlocked = isStakeUnlocked(
+        nominator.account,
+        nominatee.account.data,
+        shardus,
+        AccountsStorage.cachedNetworkAccount,
+        false // Explicitly check node states in the canUnstake endpoint
+      )
+
+      res.json({ stakeUnlocked })
+    } catch (e) {
+      if (ShardeumFlags.VerboseLogs) console.log(`Error /canUnstake`, e)
+      res.status(500).send(e.message)
+    }
+  })
+
+  shardus.registerExternalGet('canStake/:nominee', externalApiMiddleware, async (req, res) => {
+    if (trySpendServicePoints(ShardeumFlags.ServicePoints['canStake/:nominee'], req, 'canStake') === false) {
+      res.json({ error: 'node busy' })
+      return
+    }
+
+    try {
+      const nominee = await getAccountData(shardus, req.params['nominee'], { query: { type: 9 } })
+      if (nominee?.account?.data == null) {
+        res.json({ error: 'account not found' })
+        return
+      }
+      const stakeAllowed = isRestakingAllowed(nominee.account.data, AccountsStorage.cachedNetworkAccount)
+
+      res.json({ stakeAllowed })
+    } catch (e) {
+      if (ShardeumFlags.VerboseLogs) console.log(`Error /canStake`, e)
+      res.status(500).send(e.message)
     }
   })
 
@@ -1479,17 +1643,18 @@ const configShardusEndpoints = (): void => {
       id = req.query.id as string
       const addr = Address.fromString(id)
       if (addr == null) {
-        return res.json(`dumpStorage: ${id} addr == null`)
+        res.json(`dumpStorage: ${id} addr == null`)
+        return
       }
 
       //no longer storing tries in shardeumState, and there is more than one shardeum state now
 
       const storage = {} //await shardeumStateManager.dumpStorage(addr)
-      return res.json(storage)
+      res.json(storage)
     } catch (err) {
       //if(ShardeumFlags.VerboseLogs) console.log( `dumpStorage: ${id} `, err)
 
-      return res.json(`dumpStorage: ${id} ${err}`)
+      res.json(`dumpStorage: ${id} ${err}`)
     }
   })
 
@@ -1508,7 +1673,7 @@ const configShardusEndpoints = (): void => {
       return
       //return res.json(transactionStateMap)
     } catch (err) {
-      return res.json(`dumpAddressMap: ${id} ${err}`)
+      res.json(`dumpAddressMap: ${id} ${err}`)
     }
   })
 
@@ -1525,27 +1690,32 @@ const configShardusEndpoints = (): void => {
       return
       //return res.json(transactionStateMap)
     } catch (err) {
-      return res.json(`dumpShardeumStateMap: ${err}`)
+      res.json(`dumpShardeumStateMap: ${err}`)
     }
   })
 
   shardus.registerExternalGet('debug-shardeum-flags', debugMiddleware, async (req, res) => {
     try {
-      return res.json({ ShardeumFlags })
+      res.json({ ShardeumFlags })
     } catch (e) {
       /* prettier-ignore */ if (logFlags.error) console.log(e)
-      return { error: e.message }
+      res.json({ error: e.message })
     }
   })
 
   shardus.registerExternalGet('debug-set-shardeum-flag', debugMiddleware, async (req, res) => {
+    if (!shardusConfig.debug.enableDebugFlags) {
+      res.json({ error: 'debug flags are not enabled' })
+      return
+    }
     let value
     let key
     try {
       key = req.query.key as string
       value = req.query.value as string
       if (value == null) {
-        return res.json(`debug-set-shardeum-flag: ${value} == null`)
+        res.json(`debug-set-shardeum-flag: ${value} == null`)
+        return
       }
 
       let typedValue: boolean | number | string
@@ -1559,9 +1729,9 @@ const configShardusEndpoints = (): void => {
 
       updateShardeumFlag(key, typedValue)
 
-      return res.json({ [key]: ShardeumFlags[key] }) // eslint-disable-line security/detect-object-injection
+      res.json({ [key]: ShardeumFlags[key] }) // eslint-disable-line security/detect-object-injection
     } catch (err) {
-      return res.json(`debug-set-shardeum-flag: ${key} ${err.message} `)
+      res.json(`debug-set-shardeum-flag: ${key} ${err.message} `)
     }
   })
   shardus.registerExternalGet('debug-set-service-point', debugMiddleware, async (req, res) => {
@@ -1573,88 +1743,49 @@ const configShardusEndpoints = (): void => {
       key2 = req.query.key2 as string
       value = req.query.value as string
       if (value == null) {
-        return res.json(`debug-set-service-point: ${value} == null`)
+        res.json(`debug-set-service-point: ${value} == null`)
+        return
       }
       if (Number.isNaN(Number(value))) {
         /* prettier-ignore */ if (logFlags.error) console.log(`Invalid service point`, value)
-        return res.json({ error: `Invalid service point` })
+        res.json({ error: `Invalid service point` })
+        return
       }
 
       const typedValue = Number(value)
 
       updateServicePoints(key1, key2, typedValue)
 
-      return res.json({ ServicePoints: ShardeumFlags['ServicePoints'] })
+      res.json({ ServicePoints: ShardeumFlags['ServicePoints'] })
     } catch (err) {
-      return res.json(`debug-set-service-point: ${value} ${err}`)
+      res.json(`debug-set-service-point: ${value} ${err}`)
     }
   })
 
   shardus.registerExternalGet('account/:address', externalApiMiddleware, async (req, res) => {
     if (trySpendServicePoints(ShardeumFlags.ServicePoints['account/:address'], req, 'account') === false) {
-      return res.json({ error: 'node busy' })
+      res.json({ error: 'node busy' })
+      return
     }
 
     const address = req.params['address']
-    if (address.length !== 42 && address.length !== 64) {
-      return res.json({ error: 'Invalid address' })
-    }
-
-    const id = shardus.getNodeId()
-    const isInRotationBonds = shardus.isNodeInRotationBounds(id)
-    if (isInRotationBonds) {
-      return res.json({ error: 'node close to rotation edges' })
-    }
-
     try {
-      if (!req.query.type) {
-        let shardusAddress = address.toLowerCase()
-        if (address.length === 42) {
-          shardusAddress = toShardusAddress(address, AccountType.Account)
-        }
-        const hexBlockNumber = req.query.blockNumber as string
-        const hexBlockNumberStr = isHexString(hexBlockNumber) ? hexBlockNumber : null
-
-        let data: WrappedEVMAccount
-        if (isArchiverMode() && hexBlockNumberStr) {
-          data = await AccountsStorage.fetchAccountDataFromCollector(shardusAddress, hexBlockNumberStr)
-          if (!data) {
-            return res.json({ account: null })
-          }
-        } else {
-          const account = await shardus.getLocalOrRemoteAccount(shardusAddress)
-          if (!account) {
-            return res.json({ account: null })
-          }
-          data = account.data as WrappedEVMAccount
-        }
-        fixDeserializedWrappedEVMAccount(data)
-        const readableAccount = await getReadableAccountInfo(data)
-        if (readableAccount) return res.json({ account: readableAccount })
-        else res.json({ account: data })
-      } else {
-        let accountType: number
-        if (typeof req.query.type === 'string') accountType = parseInt(req.query.type)
-        if (AccountType[accountType] == null) {
-          return res.json({ error: 'Invalid account type' })
-        }
-        const secondaryAddressStr: string = (req.query.secondaryAddress as string) || ''
-        if (secondaryAddressStr !== '' && secondaryAddressStr.length !== 66) {
-          return res.json({ error: 'Invalid secondary address' })
-        }
-        const shardusAddress = toShardusAddressWithKey(address, secondaryAddressStr, accountType)
-        const account = await shardus.getLocalOrRemoteAccount(shardusAddress)
-        const readableAccount = convertBigIntsToHex(account)
-        return res.json({ account: readableAccount })
-      }
+      const accountData = await getAccountData(shardus, address, req)
+      res.json(accountData)
     } catch (error) {
-      res.json({ error })
+      res.json({ error: error.message || 'An error occurred' })
     }
   })
 
-  shardus.registerExternalGet('eth_getCode', externalApiMiddleware, async (req, res) => {
+  shardus.registerExternalGet('eth_getCode', externalApiMiddleware as any, async (req, res) => {
+    if (!AccountsStorage.cachedNetworkAccount.current.smartContractSupport) {
+      res.json({ contractCode: '0x' })
+      return
+    }
+
     if (trySpendServicePoints(ShardeumFlags.ServicePoints['eth_getCode'], req, 'account') === false) {
-      return res.json({ error: 'node busy' })
+      res.json({ error: 'node busy' })
+      return
     }
 
     try {
@@ -1666,17 +1797,16 @@ const configShardusEndpoints = (): void => {
 
       let wrappedEVMAccount: WrappedEVMAccount
       if (isArchiverMode() && hexBlockNumberStr) {
-        wrappedEVMAccount = await AccountsStorage.fetchAccountDataFromCollector(
-          shardusAddress,
-          hexBlockNumberStr
-        )
+        wrappedEVMAccount = await AccountsStorage.fetchAccountDataFromCollector(shardusAddress, hexBlockNumberStr)
         if (!wrappedEVMAccount) {
-          return res.json({ contractCode: '0x' })
+          res.json({ contractCode: '0x' })
+          return
         }
       } else {
         const account = await shardus.getLocalOrRemoteAccount(shardusAddress)
         if (!account || !account.data) {
-          return res.json({ contractCode: '0x' })
+          res.json({ contractCode: '0x' })
+          return
         }
         wrappedEVMAccount = account.data as WrappedEVMAccount
       }
@@ -1689,13 +1819,14 @@ const configShardusEndpoints = (): void => {
         useRICache: true,
       })
       if (!codeAccount || !codeAccount.data) {
-        return res.json({ contractCode: '0x' })
+        res.json({ contractCode: '0x' })
+        return
       }
 
       const wrappedCodeAccount = codeAccount.data as WrappedEVMAccount
       fixDeserializedWrappedEVMAccount(wrappedCodeAccount)
       const contractCode = wrappedCodeAccount.codeByte ? bytesToHex(wrappedCodeAccount.codeByte) : '0x'
-      return res.json({ contractCode })
+      res.json({ contractCode })
     } catch (error) {
       /* prettier-ignore */ if (logFlags.dapp_verbose) console.log('eth_getCode: ' + formatErrorMessage(error))
       res.json({ error })
@@ -1704,7 +1835,8 @@ const configShardusEndpoints = (): void => {
 
   shardus.registerExternalGet('eth_gasPrice', externalApiMiddleware, async (req, res) => {
     if (trySpendServicePoints(ShardeumFlags.ServicePoints['eth_gasPrice'], req, 'account') === false) {
-      return res.json({ error: 'node busy' })
+      res.json({ error: 'node busy' })
+      return
     }
 
     try {
@@ -1713,7 +1845,7 @@ const configShardusEndpoints = (): void => {
         ShardeumFlags.baselineTxGasUsage,
         await AccountsStorage.getCachedNetworkAccount()
       )
-      return res.json({ result: `0x${result.toString(16)}` })
+      res.json({ result: `0x${result.toString(16)}` })
     } catch (error) {
       /* prettier-ignore */ if (logFlags.dapp_verbose) console.log('eth_gasPrice: ' + formatErrorMessage(error))
       res.json({ error })
@@ -1724,11 +1856,13 @@ const configShardusEndpoints = (): void => {
     // if(isDebugMode()){
     //   return res.json(`endpoint not available`)
     // }
-    if (
-      trySpendServicePoints(ShardeumFlags.ServicePoints['contract/call'].endpoint, req, 'call-endpoint') ===
-      false
-    ) {
-      return res.json({ result: null, error: 'node busy' })
+    if (!AccountsStorage.cachedNetworkAccount.current.smartContractSupport) {
+      res.json({ result: null, error: 'Smart contracts are not supported' })
+      return
+    }
+    if (trySpendServicePoints(ShardeumFlags.ServicePoints['contract/call'].endpoint, req, 'call-endpoint') === false) {
+      res.json({ result: null, error: 'node busy' })
+      return
     }
 
     try {
@@ -1759,9 +1893,7 @@ const configShardusEndpoints = (): void => {
           //to do convert to timestamp query getAccountTimestamp!!
           caAccount = await AccountsStorage.getAccount(caShardusAddress)
           if (caAccount) {
-            const index = ERC20TokenBalanceMap.findIndex(
-              (x) => x.to === callObj.to && x.data === callObj.data
-            )
+            const index = ERC20TokenBalanceMap.findIndex((x) => x.to === callObj.to && x.data === callObj.data)
             if (index > -1) {
               const tokenBalanceResult = ERC20TokenBalanceMap[index] // eslint-disable-line security/detect-object-injection
               /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('Found in the ERC20TokenBalanceMap; index:', index, callObj.to)
@@ -1770,7 +1902,8 @@ const configShardusEndpoints = (): void => {
                 // The contract account is not updated yet.
                 ERC20TokenBalanceMap.push(tokenBalanceResult)
                 /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`eth call for ERC20TokenBalanceMap`, callObj.to, callObj.data)
-                return res.json({ result: tokenBalanceResult.result })
+                res.json({ result: tokenBalanceResult.result })
+                return
               }
             }
           }
@@ -1795,17 +1928,19 @@ const configShardusEndpoints = (): void => {
               `${consensusNode.externalIp}:${consensusNode.externalPort}/contract/call`,
               callObj
             )
-            if (postResp.body != null && postResp.body != '') {
+            if (postResp != null && postResp.body != null && postResp.body != '') {
               //getResp.body
 
               /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`Node is in remote shard: gotResp:${Utils.safeStringify(postResp.body)}`)
               //res.json({ result: callResult.execResult.returnValue.toString() })
               //return res.json({ result: '0x' + postResp.body })   //I think the 0x is worse?
-              return res.json({ result: postResp.body.result })
+              res.json({ result: postResp.body.result })
+              return
             }
           } else {
             if (ShardeumFlags.VerboseLogs) console.log(`Node is in remote shard: consensusNode = null`)
-            return res.json({ result: null })
+            res.json({ result: null })
+            return
           }
         } else {
           if (ShardeumFlags.VerboseLogs) console.log(`Node is in remote shard: false`)
@@ -1813,11 +1948,9 @@ const configShardusEndpoints = (): void => {
       }
 
       // if we are going to handle the call directly charge 20 points.
-      if (
-        trySpendServicePoints(ShardeumFlags.ServicePoints['contract/call'].direct, req, 'call-direct') ===
-        false
-      ) {
-        return res.json({ result: null, error: 'node busy' })
+      if (trySpendServicePoints(ShardeumFlags.ServicePoints['contract/call'].direct, req, 'call-direct') === false) {
+        res.json({ result: null, error: 'node busy' })
+        return
       }
 
       const callTxState = getCallTXState() //this isn't so great..
@@ -1831,7 +1964,7 @@ const configShardusEndpoints = (): void => {
       } else {
         const acctData = {
           nonce: 0,
-          balance: oneSHM * BigInt(100), // 100 SHM.  This is a temporary account that will never exist.
+          balance: BigInt(0),
         }
         const fakeAccount = Account.fromAccountData(acctData)
         callTxState._transactionState.insertFirstAccountReads(opt.caller, fakeAccount)
@@ -1852,7 +1985,6 @@ const configShardusEndpoints = (): void => {
         opt['block'] = blocks[latestBlock] // eslint-disable-line security/detect-object-injection
       }
 
-
       const customEVM = new EthereumVirtualMachine({
         common: evmCommon,
         stateManager: callTxState,
@@ -1862,7 +1994,7 @@ const configShardusEndpoints = (): void => {
         block: opt['block'],
       }
       let callResult: EVMResult
-      try{
+      try {
         if (isArchiverMode() && useLatestState === false) {
           await runWithContextAsync(async () => {
             callResult = await customEVM.runCall(opt)
@@ -1870,7 +2002,7 @@ const configShardusEndpoints = (): void => {
         } else {
           callResult = await customEVM.runCall(opt)
         }
-      } finally{
+      } finally {
         customEVM.cleanUp()
       }
 
@@ -1900,35 +2032,88 @@ const configShardusEndpoints = (): void => {
 
       if (callResult.execResult.exceptionError) {
         if (ShardeumFlags.VerboseLogs) console.log('Execution Error:', callResult.execResult.exceptionError)
-        return res.json({
+        // Extract error type from exceptionError
+        let revertReason = callResult.execResult.exceptionError.error as string
+        const errorType = callResult.execResult.exceptionError.errorType || 'unknown'
+        const isOutOfGas =
+          revertReason.toLowerCase().includes('out of gas') || revertReason.toLowerCase().includes('oog')
+
+        // Get decoded revert reason if available
+        let decodedReason = null
+        if (callResult.execResult.returnValue && callResult.execResult.returnValue.length > 0) {
+          decodedReason = decodeRevertReasonFromReturnValue(callResult.execResult.returnValue)
+        } else if (isOutOfGas) {
+          decodedReason = 'out of gas'
+        }
+
+        // Enhanced error reason determination
+        if (decodedReason) {
+          revertReason = decodedReason
+        } else if (callResult.execResult.returnValue && callResult.execResult.returnValue.length > 0) {
+          // If we have return data but couldn't decode it, show the raw data
+          const rawHex = bytesToHex(callResult.execResult.returnValue)
+          revertReason = `revert with data: ${rawHex}`
+        } else {
+          // No return data - could be a simple require() failure or out of gas
+          if (isOutOfGas) {
+            revertReason = 'out of gas'
+          } else {
+            // Check the error type for more context
+            switch (errorType) {
+              case 'EvmError':
+                revertReason = `EVM error: ${revertReason}`
+                break
+              case 'VmError':
+                revertReason = `VM error: ${revertReason}`
+                break
+              default:
+                revertReason = `${errorType}: ${revertReason}`
+            }
+          }
+        }
+
+        // Format the error message to be more descriptive
+        let errorMessage = 'execution reverted'
+
+        // Only add the revert reason if it's not just 'revert'
+        if (revertReason && revertReason !== 'revert') {
+          // Check if the reason already contains 'revert' to avoid duplication
+          if (revertReason.toLowerCase().includes('revert')) {
+            errorMessage = revertReason
+          } else {
+            errorMessage = `${errorMessage}: ${revertReason}`
+          }
+        }
+
+        res.json({
           result: {
             error: {
               code: -32000,
-              message:
-                `execution reverted: ${callResult.execResult.exceptionError.errorType} ` +
-                `${callResult.execResult.exceptionError.error}`,
-              data: bytesToHex(callResult.execResult.returnValue),
+              message: errorMessage,
             },
           },
         })
+        return
       }
 
       res.json({ result: returnedValue })
     } catch (e) {
       if (ShardeumFlags.VerboseLogs) console.log('Error eth_call', e)
-      return res.json({ result: null })
+      res.json({ result: null })
+      return
     }
   })
 
   shardus.registerExternalPost('contract/accesslist', externalApiMiddleware, async (req, res) => {
+    if (!AccountsStorage.cachedNetworkAccount.current.smartContractSupport) {
+      res.json({ result: null, error: 'Smart contracts are not supported' })
+      return
+    }
     if (
-      trySpendServicePoints(
-        ShardeumFlags.ServicePoints['contract/accesslist'].endpoint,
-        req,
-        'accesslist'
-      ) === false
+      trySpendServicePoints(ShardeumFlags.ServicePoints['contract/accesslist'].endpoint, req, 'accesslist') === false
     ) {
-      return res.json({ result: null, error: 'node busy' })
+      res.json({ result: null, error: 'node busy' })
+      return
     }
 
     try {
@@ -1940,19 +2125,20 @@ const configShardusEndpoints = (): void => {
       res.json(result)
     } catch (e) {
       if (ShardeumFlags.VerboseLogs) console.log('Error predict accessList', e)
-      return res.json([])
+      res.json([])
     }
   })
 
   shardus.registerExternalPost('contract/accesslist-warmup', externalApiMiddleware, async (req, res) => {
+    if (!AccountsStorage.cachedNetworkAccount.current.smartContractSupport) {
+      res.json({ result: null, error: 'Smart contracts are not supported' })
+      return
+    }
     if (
-      trySpendServicePoints(
-        ShardeumFlags.ServicePoints['contract/accesslist'].endpoint,
-        req,
-        'accesslist'
-      ) === false
+      trySpendServicePoints(ShardeumFlags.ServicePoints['contract/accesslist'].endpoint, req, 'accesslist') === false
     ) {
-      return res.json({ result: null, error: 'node busy' })
+      res.json({ result: null, error: 'node busy' })
+      return
     }
 
     try {
@@ -1964,23 +2150,36 @@ const configShardusEndpoints = (): void => {
       res.json(result)
     } catch (e) {
       if (ShardeumFlags.VerboseLogs) console.log('Error predict accessList warmup', e)
-      return res.json([])
+      res.json([])
     }
   })
 
   shardus.registerExternalPost('contract/estimateGas', externalApiMiddleware, async (req, res) => {
-    if (
-      trySpendServicePoints(
-        ShardeumFlags.ServicePoints['contract/estimateGas'].endpoint,
-        req,
-        'estimateGas'
-      ) === false
-    ) {
-      return res.json({ result: null, error: 'node busy' })
-    }
-
     if (ShardeumFlags.supportEstimateGas === false) {
-      return res.json({ result: null, error: 'estimateGas not supported' })
+      res.json({ result: null, error: 'estimateGas not supported' })
+      return
+    }
+    if (!isServiceMode()) {
+      const response = { success: false, reason: '', status: 500 }
+      if (AccountsStorage.cachedNetworkAccount === undefined) {
+        res.json({ ...response, reason: `Network account not available yet` })
+        return
+      }
+      if (AccountsStorage.cachedNetworkAccount.current.enableRPCEndpoints === false) {
+        if (ShardeumFlags.controlledRPCEndpoints.includes('contract/estimateGas')) {
+          res.json({
+            ...response,
+            reason: `The current RPC endpoint is disabled in the production network`,
+          })
+          return
+        }
+      }
+    }
+    if (
+      trySpendServicePoints(ShardeumFlags.ServicePoints['contract/estimateGas'].endpoint, req, 'estimateGas') === false
+    ) {
+      res.json({ result: null, error: 'node busy' })
+      return
     }
 
     try {
@@ -1992,7 +2191,7 @@ const configShardusEndpoints = (): void => {
       res.json(result)
     } catch (e) {
       if (ShardeumFlags.VerboseLogs) console.log('Error estimate gas', e)
-      return res.json({
+      res.json({
         result: {
           error: {
             code: -32000,
@@ -2005,7 +2204,8 @@ const configShardusEndpoints = (): void => {
 
   shardus.registerExternalGet('tx/:hash', externalApiMiddleware, async (req, res) => {
     if (trySpendServicePoints(ShardeumFlags.ServicePoints['tx/:hash'], req, 'tx') === false) {
-      return res.json({ error: 'node busy' })
+      res.json({ error: 'node busy' })
+      return
     }
 
     const txHash = req.params['hash']
@@ -2017,16 +2217,19 @@ const configShardusEndpoints = (): void => {
         if (cachedAppData && cachedAppData.appData) {
           /* prettier-ignore */ if (logFlags.shardedCache) console.log(`cachedAppData: Found tx receipt for ${txHash} ${Date.now()}`)
           const receipt = cachedAppData.appData as ShardusTypes.WrappedData
-          return res.json({ account: convertBigIntsToHex(receipt.data) })
+          res.json({ account: convertBigIntsToHex(receipt.data) })
+          return
         } else {
           // tools will ask for a tx receipt before it exists!
           // we could register a "waiting" placeholer cache item
           /* prettier-ignore */ if (logFlags.shardedCache) console.log(`cachedAppData: Unable to find tx receipt for ${txHash} ${Date.now()}`)
         }
-        return res.json({ account: null })
+        res.json({ account: null })
+        return
       } catch (error) {
         /* prettier-ignore */ if (logFlags.shardedCache) console.log('cachedAppData: Unable to get tx receipt: ' + formatErrorMessage(error))
-        return res.json({ account: null })
+        res.json({ account: null })
+        return
       }
     } else {
       try {
@@ -2039,7 +2242,8 @@ const configShardusEndpoints = (): void => {
           //   return res.json({ account: transactionFailHashMap[txHash] })
           // }
           /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`No tx found for ${shardusAddress}`) //, accounts[shardusAddress])
-          return res.json({ account: null })
+          res.json({ account: null })
+          return
         }
         const data = account.data
         fixDeserializedWrappedEVMAccount(data as WrappedEVMAccount)
@@ -2069,7 +2273,8 @@ const configShardusEndpoints = (): void => {
       const appData = debugAppdata.get(txHash)
 
       if (appData == null) {
-        return res.json(Utils.safeStringify({ result: `no appData` }))
+        res.json(Utils.safeStringify({ result: `no appData` }))
+        return
       }
 
       //return res.json(`${Utils.safeStringify(appData)}`)
@@ -2079,7 +2284,7 @@ const configShardusEndpoints = (): void => {
       res.end()
     } catch (error) {
       /* prettier-ignore */ if (logFlags.error) console.error('Error in debug-appdata endpoint:', error)
-      res.status(500).json({ error: error.message})
+      res.status(500).json({ error: error.message })
     }
   })
 
@@ -2157,7 +2362,8 @@ const configShardusEndpoints = (): void => {
     try {
       const { start } = req.query
       if (!start) {
-        return res.json({ success: false, reason: 'start value is not defined!' })
+        res.json({ success: false, reason: 'start value is not defined!' })
+        return
       }
       let skip: number
       if (typeof start === 'string') {
@@ -2172,6 +2378,24 @@ const configShardusEndpoints = (): void => {
     } catch (error) {
       /* prettier-ignore */ if (logFlags.error) console.error('Error in processing genesis_accounts request:', error)
       res.status(500).json({ error: 'Internal Server Error' })
+    }
+  })
+
+  shardus.registerExternalGet('secure_accounts', externalApiMiddleware, async (req, res) => {
+    try {
+      const secureAccounts = []
+      for (const secureAccountConfig of secureAccountDataMap.values()) {
+        const [secureAccount, sourceAccount, recipientAccount] = await Promise.all([
+          AccountsStorage.getAccount(secureAccountConfig.SecureAccountAddress),
+          AccountsStorage.getAccount(secureAccountConfig.SourceFundsAddress),
+          AccountsStorage.getAccount(secureAccountConfig.RecipientFundsAddress),
+        ])
+        secureAccounts.push({ secureAccount, sourceAccount, recipientAccount, secureAccountConfig })
+      }
+      res.json({ success: true, accounts: secureAccounts })
+    } catch (error) {
+      /* prettier-ignore */ if (logFlags.error) console.error('Error in processing secure_accounts request:', error)
+      res.status(500).json({ success: false, reason: 'Internal Server Error' })
     }
   })
 
@@ -2198,34 +2422,29 @@ const configShardusEndpoints = (): void => {
       })
     } catch (error) {
       /* prettier-ignore */ if (logFlags.error) console.error('Error in processing system-info request:', error)
-      res.status(500).json({ error: error.message})
+      res.status(500).json({ error: error.message })
     }
   })
 
-  shardus.registerExternalPut(
-    'query-certificate',
-    externalApiMiddleware,
-    async (req: Request, res: Response) => {
-      try {
-        nestedCountersInstance.countEvent('shardeum-penalty', 'called query-certificate')
-
-        const queryCertRes = await queryCertificateHandler(req, shardus)
-        if (ShardeumFlags.VerboseLogs) console.log('queryCertRes', queryCertRes)
-        if (queryCertRes.success) {
-          const successRes = queryCertRes as CertSignaturesResult
-          stakeCert = successRes.signedStakeCert
-          /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `queryCertificateHandler success`)
-        } else {
-          /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `queryCertificateHandler failed with reason: ${(queryCertRes as ValidatorError).reason}`)
-        }
-
-        return res.json(Utils.safeJsonParse(Utils.safeStringify(queryCertRes)))
-      } catch (error) {
-        /* prettier-ignore */ if (logFlags.error) console.error('Error in processing query-certificate request:', error)
-        res.status(500).json({ error: 'Internal Server Error' })
+  shardus.registerExternalPut('query-certificate', externalApiMiddleware, async (req: Request, res: Response) => {
+    try {
+      nestedCountersInstance.countEvent('shardeum-penalty', 'called query-certificate')
+      const queryCertRes = await queryCertificateHandler(req, shardus)
+      if (ShardeumFlags.VerboseLogs) console.log('queryCertRes', queryCertRes)
+      if (queryCertRes.success) {
+        const successRes = queryCertRes as CertSignaturesResult
+        stakeCert = successRes.signedStakeCert
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `queryCertificateHandler success`)
+      } else {
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `queryCertificateHandler failed with reason: ${(queryCertRes as ValidatorError).reason}`)
       }
+
+      res.json(Utils.safeJsonParse(Utils.safeStringify(queryCertRes)))
+    } catch (error) {
+      /* prettier-ignore */ if (logFlags.error) console.error('Error in processing query-certificate request:', error)
+      res.status(500).json({ error: 'Internal Server Error' })
     }
-  )
+  })
 
   // Returns the latest value from isReadyToJoin call
   // TODO verify if this is used by the node operator
@@ -2233,7 +2452,7 @@ const configShardusEndpoints = (): void => {
     try {
       const publicKey = shardus.crypto.getPublicKey()
 
-      return res.json({ isReady: isReadyToJoinLatestValue, nodePubKey: publicKey })
+      res.json({ isReady: isReadyToJoinLatestValue, nodePubKey: publicKey })
     } catch (error) {
       /* prettier-ignore */ if (logFlags.error) console.error('Error in processing debug-is-ready-to-join request:', error)
       res.status(500).json({ error: 'Internal Server Error' })
@@ -2246,13 +2465,14 @@ const configShardusEndpoints = (): void => {
       const threshold = Number(req.query.threshold)
 
       if (isNaN(threshold) || threshold <= 0) {
-        return res.json({ error: `Invalid threshold: ${req.query.threshold}` })
+        res.json({ error: `Invalid threshold: ${req.query.threshold}` })
+        return
       }
 
       //startBlockedCheck(threshold)
-      return res.json({ success: `Threshold set to ${threshold}ms` })
+      res.json({ success: `Threshold set to ${threshold}ms` })
     } catch (err) {
-      return res.json({ error: `Error setting threshold: ${err.toString()}` })
+      res.json({ error: `Error setting threshold: ${err.toString()}` })
     }
   })
 
@@ -2271,26 +2491,377 @@ const configShardusEndpoints = (): void => {
         /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-admin-certificate', `putAdminCertificateHandler failed with reason: ${(certRes as ValidatorError).reason}`)
       }
 
-      return res.json(certRes)
+      res.json(certRes)
     } catch (error) {
       /* prettier-ignore */ if (logFlags.error) console.error('Error in processing admin-certificate request:', error)
       res.status(500).json({ error: 'Internal Server Error' })
     }
   })
-  
+
   shardus.registerExternalGet('is-alive', async (req, res) => {
     nestedCountersInstance.countEvent('endpoint', 'is-alive')
-    return res.sendStatus(200)
+    res.sendStatus(200)
   })
-  
+
   shardus.registerExternalGet('is-healthy', async (req, res) => {
-    // TODO: Add actual health check logic
+    const dbHealthy = await AccountsStorage.checkDatabaseHealth()
+    const result = {
+      status: dbHealthy ? 'healthy' : 'degraded',
+      uptime: process.uptime(),
+      timestamp: new Date().toISOString(),
+      database: dbHealthy ? 'healthy' : 'unreachable',
+    }
     nestedCountersInstance.countEvent('endpoint', 'health-check')
-    return res.sendStatus(200)
+
+    // fastify automatically converts 500 body if not explicitly set like this
+    res.header('Content-Type', 'application/json')
+    res.status(dbHealthy ? 200 : 500).send(result)
+  })
+
+  shardus.registerExternalGet('is-genesis-node/:nominator', async (req, res) => {
+    const isTicketTypesEnabled = ShardeumFlags.ticketTypesEnabled
+    /* prettier-ignore */ if (logFlags.debug) console.log(`[is-genesis-node] isTicketsEnabled: ${isTicketTypesEnabled}`)
+    if (!isTicketTypesEnabled) {
+      return res.json({ success: true, reason: 'Ticket types are not enabled' })
+    }
+    let senderAddress: Address
+    try {
+      senderAddress = Address.fromString(req.params['nominator'])
+    } catch (error) {
+      return res.json({ success: false, reason: 'Invalid address' })
+    }
+    const doesNominatorHaveTicketTypeResponse: { success: boolean; reason: string; enabled: boolean } =
+      doesTransactionSenderHaveTicketType({ ticketType: TicketTypes.SILVER, senderAddress })
+    /* prettier-ignore */ if (logFlags.debug) console.log(
+      `[is-genesis-node] doesNominatorHaveTicketTypeResponse: ${doesNominatorHaveTicketTypeResponse}`
+    )
+    if (doesNominatorHaveTicketTypeResponse.enabled && !doesNominatorHaveTicketTypeResponse.success) {
+      return res.json({
+        success: doesNominatorHaveTicketTypeResponse.success,
+        reason: doesNominatorHaveTicketTypeResponse.reason,
+      })
+    } else {
+      return res.json({ success: true, reason: 'Genesis Node detected' })
+    }
   })
 }
 
-/***
+const configShardusNetworkTransactions = (): void => {
+  shardus.serviceQueue.registerBeforeAddVerifier(
+    'nodeReward',
+    async (txEntry: P2P.ServiceQueueTypes.AddNetworkTx<SignedNodeRewardTxData>) => {
+      const tx = txEntry.txData
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('Validating nodeReward fields', Utils.safeStringify(tx))
+      try {
+        if (!crypto.verifyObj(tx)) {
+          /* prettier-ignore */
+          if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerifier - nodeReward: fail Invalid signature', Utils.safeStringify(tx))
+          return false
+        }
+      } catch (e) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('Invalid signature for internal tx', Utils.safeStringify(tx))
+        return false
+      }
+
+      // Strict schema validation - reject any extra fields
+      const allowedFields = ['publicKey', 'nodeId', 'endTime', 'sign']
+      const txKeys = Object.keys(tx)
+      for (const key of txKeys) {
+        if (!allowedFields.includes(key)) {
+          /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`registerBeforeAddVerifier - nodeReward: fail unexpected field ${key}`, Utils.safeStringify(tx))
+          /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `registerBeforeAddVerifier nodeReward fail unexpected field ${key}`)
+          return false
+        }
+      }
+
+      const shardusAddress = tx.publicKey?.toLowerCase()
+      const account = await shardus.getLocalOrRemoteAccount(shardusAddress)
+      if (!account) {
+        console.log(
+          `registerBeforeAddVerifier - nodeReward: Account for shardus address ${shardusAddress} not found, do not add tx`
+        )
+        return false
+      }
+      if (!account.data) {
+        console.log(
+          `registerBeforeAddVerifier - nodeReward: Account for shardus address ${shardusAddress} has no data, do not add tx`
+        )
+        return false
+      }
+      if ((account.data as NodeAccount2).nominator == null) {
+        console.log(
+          `registerBeforeAddVerifier - nodeReward: Account for shardus address ${shardusAddress} has null nominator, do not add tx`
+        )
+        return false
+      }
+      if (txEntry.priority !== 0) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerifier - nodeReward: fail Invalid priority', Utils.safeStringify(tx))
+        return false
+      }
+      if (txEntry.subQueueKey == null || txEntry.subQueueKey != tx.publicKey) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerifier - nodeReward: fail Invalid subQueueKey', Utils.safeStringify(tx))
+        return false
+      }
+      if (!tx.publicKey || tx.publicKey === '' || tx.publicKey.length !== 64) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerify nodeReward fail invalid publicKey field', Utils.safeStringify(tx))
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `registerBeforeAddVerify nodeReward fail invalid publicKey field`)
+        return false
+      }
+
+      const nodePubKey = shardus.getRemovedNodePubKeyFromCache(tx.nodeId)
+      if (nodePubKey == null || tx.publicKey !== nodePubKey) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerify nodeReward fail invalid nodeId field', Utils.safeStringify(tx))
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `registerBeforeAddVerify nodeReward fail invalid nodeId field`)
+        return false
+      }
+      const amountOfCycles = 5
+      const latestCycles = shardus.getLatestCycles(amountOfCycles)
+      if (tx.endTime === undefined) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerify nodeReward fail endTime field missing', Utils.safeStringify(tx))
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `registerBeforeAddVerify nodeReward fail endTime field missing`)
+        return false
+      }
+
+      const nodeDeactivatedCycle = latestCycles.find(
+        (cycle) =>
+          cycle.removed.includes(tx.nodeId) ||
+          cycle.apoptosized.includes(tx.nodeId) ||
+          cycle.appRemoved.includes(tx.nodeId)
+      )
+      if (!nodeDeactivatedCycle) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerify nodeReward fail !nodeDeactivatedCycle', Utils.safeStringify(tx))
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `registerBeforeAddVerify nodeReward fail !nodeDeactivatedCycle`)
+        return false
+      }
+      const removeCycleRange = [nodeDeactivatedCycle.start, nodeDeactivatedCycle.start + nodeDeactivatedCycle.duration]
+      if (tx.endTime == null) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerify nodeReward fail endTime field missing', Utils.safeStringify(tx))
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `registerBeforeAddVerify nodeReward fail endTime field missing`)
+        return false
+      }
+
+      if (tx.endTime < removeCycleRange[0] || tx.endTime > removeCycleRange[1]) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerify nodeReward fail endTime is not in range', Utils.safeStringify(tx))
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `registerBeforeAddVerify nodeReward fail endTime is not in range`)
+        return false
+      }
+
+      const nodeRemovedCycle = latestCycles.find(
+        (cycle) => cycle.removed.includes(tx.nodeId) || cycle.lost.includes(tx.nodeId)
+      )
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('nodeRemovedCycle', nodeRemovedCycle)
+      if (!nodeRemovedCycle) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerify nodeReward fail !nodeRemovedCycle', Utils.safeStringify(tx))
+        /* prettier-ignore */ nestedCountersInstance.countEvent(
+        'shardeum-staking',
+        `registerBeforeAddVerify nodeReward fail !nodeRemovedCycle`
+      )
+        return false
+      }
+
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerify nodeReward success', Utils.safeStringify(tx))
+      return true
+    }
+  )
+  shardus.serviceQueue.registerApplyVerifier(
+    'nodeReward',
+    async (txEntry: P2P.ServiceQueueTypes.AddNetworkTx<SignedNodeRewardTxData>) => {
+      const tx = txEntry.txData
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('Validating nodeReward applied', Utils.safeStringify(tx))
+      const shardusAddress = tx.publicKey?.toLowerCase()
+      const account = await shardus.getLocalOrRemoteAccount(shardusAddress)
+      if (!account) {
+        console.log(
+          `registerApplyVerifier - nodeReward: Account for shardus address ${shardusAddress} not found, removing tx`
+        )
+        return true
+      }
+      if (!account.data) {
+        console.log(
+          `registerApplyVerifier - nodeReward: Account for shardus address ${shardusAddress} has no data, removing tx`
+        )
+        return true
+      }
+      const data = account.data as NodeAccount2
+      if (data.nominator == null) {
+        console.log(
+          `registerApplyVerifier - nodeReward: Account for shardus address ${shardusAddress} has null nominator, removing tx`
+        )
+        return true
+      }
+      const appliedEntry = data.rewardEndTime === tx.endTime
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerApplyVerify nodeReward appliedEntry', appliedEntry)
+      return appliedEntry
+    }
+  )
+  shardus.serviceQueue.registerBeforeAddVerifier(
+    'nodeInitReward',
+    async (txEntry: P2P.ServiceQueueTypes.AddNetworkTx<SignedNodeInitTxData>) => {
+      const tx = txEntry.txData
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('Validating nodeInitReward', safeStringify(tx))
+
+      const isValid = crypto.verifyObj(tx)
+      if (!isValid) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validate nodeInitReward fail Invalid signature', Utils.safeStringify(tx))
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validate nodeInitReward fail Invalid signature`)
+        return false
+      }
+
+      // Strict schema validation - reject any extra fields
+      const allowedFields = ['publicKey', 'nodeId', 'startTime', 'sign']
+      const txKeys = Object.keys(tx)
+      for (const key of txKeys) {
+        if (!allowedFields.includes(key)) {
+          /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`registerBeforeAddVerifier - nodeInitReward: fail unexpected field ${key}`, Utils.safeStringify(tx))
+          /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `registerBeforeAddVerifier nodeInitReward fail unexpected field ${key}`)
+          return false
+        }
+      }
+
+      const shardusAddress = tx.publicKey?.toLowerCase()
+      const account = await shardus.getLocalOrRemoteAccount(shardusAddress)
+      if (!account) {
+        console.log(
+          `registerBeforeAddVerifier - nodeInitReward: Account for shardus address ${shardusAddress} not found, do not add tx`
+        )
+        return false
+      }
+      if (!account.data) {
+        console.log(
+          `registerBeforeAddVerifier - nodeInitReward: Account for shardus address ${shardusAddress} has no data, do not add tx`
+        )
+        return false
+      }
+      if ((account.data as NodeAccount2).nominator == null) {
+        console.log(
+          `registerBeforeAddVerifier - nodeInitReward: Account for shardus address ${shardusAddress} has null nominator, do not add tx`
+        )
+        return false
+      }
+      if (txEntry.subQueueKey == null || txEntry.subQueueKey != tx.publicKey) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerifier - nodeInitReward: fail Invalid subQueueKey', Utils.safeStringify(tx))
+        return false
+      }
+
+      const node = shardus.getNode(tx.nodeId)
+      if (node == null || tx.publicKey !== node.publicKey) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerBeforeAddVerify nodeInitReward fail invalid nodeId field', Utils.safeStringify(tx))
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `registerBeforeAddVerify nodeInitReward fail invalid nodeId field`)
+        return false
+      }
+      const latestCycles = shardus.getLatestCycles(5)
+      const nodeActivedCycle = latestCycles.find((cycle) => cycle.activatedPublicKeys.includes(tx.publicKey))
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('nodeActivedCycle', nodeActivedCycle)
+      if (!nodeActivedCycle) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validate nodeInitReward fail !nodeActivedCycle', Utils.safeStringify(tx))
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validate nodeInitReward fail !nodeActivedCycle`)
+        return false
+      }
+      if (nodeActivedCycle.start !== tx.startTime) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validate nodeInitReward fail nodeActivedCycle.start !== tx.nodeActivatedTime', Utils.safeStringify(tx))
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validate nodeInitReward fail nodeActivedCycle.start !== tx.nodeActivatedTime`)
+        return false
+      }
+
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('validate nodeInitReward success', Utils.safeStringify(tx))
+      return true
+    }
+  )
+  shardus.serviceQueue.registerApplyVerifier(
+    'nodeInitReward',
+    async (txEntry: P2P.ServiceQueueTypes.AddNetworkTx<SignedNodeInitTxData>) => {
+      const tx = txEntry.txData
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('Validating nodeInitReward applied', Utils.safeStringify(tx))
+      const shardusAddress = tx.publicKey?.toLowerCase()
+      const account = await shardus.getLocalOrRemoteAccount(shardusAddress)
+      if (!account) {
+        console.log(
+          `registerApplyVerifier - nodeInitReward: Account for shardus address ${shardusAddress} not found, removing tx`
+        )
+        return true
+      }
+      if (!account.data) {
+        console.log(
+          `registerApplyVerifier - nodeReward: Account for shardus address ${shardusAddress} has no data, removing tx`
+        )
+        return true
+      }
+      const data = account.data as NodeAccount2
+      if (data.nominator == null) {
+        console.log(
+          `registerApplyVerifier - nodeInitReward: Account for shardus address ${shardusAddress} has null nominator, removing tx`
+        )
+        return true
+      }
+
+      // check if nodeAccount.rewardStartTime is already set to tx.nodeActivatedTime
+      if (data.rewardStartTime >= tx.startTime) {
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `validateInitRewardState success rewardStartTime already set`)
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerApplyVerify nodeInitReward data.rewardStartTime >= tx.startTime')
+        return true
+      }
+
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('registerApplyVerify nodeInitReward node.rewardStartTime not applied yet')
+      return false
+    }
+  )
+  shardus.serviceQueue.registerShutdownHandler(
+    'nodeInitReward',
+    (node: P2P.NodeListTypes.Node, record: P2P.CycleCreatorTypes.CycleRecord) => {
+      if (record.activated.includes(node.id)) {
+        if (record.txadd.some((entry) => entry.txData.nodeId === node.id && entry.type === 'nodeInitReward')) {
+          /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`shutdown condition: active node with id ${node.id} is already in txadd (nodeInitReward); this should not happen`)
+        } else {
+          return {
+            type: 'nodeInitReward',
+            txData: {
+              startTime: record.start,
+              publicKey: node.publicKey,
+              nodeId: node.id,
+            },
+            priority: 1,
+            subQueueKey: node.publicKey,
+          }
+        }
+      }
+    }
+  )
+  shardus.serviceQueue.registerShutdownHandler(
+    'nodeReward',
+    (node: P2P.NodeListTypes.Node, record: P2P.CycleCreatorTypes.CycleRecord) => {
+      if (record.txadd.some((entry) => entry.txData.nodeId === node.id && entry.type === 'nodeReward')) {
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`shutdown condition: active node with id ${node.id} is already in txadd; this should not happen`)
+        return
+      }
+
+      // get latest entry for node in txList. and if it is init then we inject otherwise continue
+      // first iterate over txlist backwards and get first entry that has public key of node
+      const txListEntry = shardus.serviceQueue.getLatestNetworkTxEntryForSubqueueKey(node.publicKey)
+      if (txListEntry && txListEntry.tx.type === 'nodeReward') {
+        /** prettier-ignore */ if (ShardeumFlags.VerboseLogs)
+          console.log(
+            `Skipping creation of shutdown reward tx (last entry already is of type ${txListEntry.tx.type})`,
+            Utils.safeStringify(txListEntry)
+          )
+        return
+      }
+      /** prettier-ignore */ if (ShardeumFlags.VerboseLogs)
+        console.log(`Creating a shutdown reward tx`, Utils.safeStringify(txListEntry), Utils.safeStringify(node))
+      return {
+        type: 'nodeReward',
+        txData: {
+          endTime: record.start,
+          publicKey: node.publicKey,
+          nodeId: node.id,
+        },
+        priority: 0,
+        subQueueKey: node.publicKey,
+      }
+    }
+  )
+}
+
+/*** |an
  *    #### ##    ## ######## ######## ########  ##    ##    ###    ##          ######## ##     ##
  *     ##  ###   ##    ##    ##       ##     ## ###   ##   ## ##   ##             ##     ##   ##
  *     ##  ####  ##    ##    ##       ##     ## ####  ##  ##   ##  ##             ##      ## ##
@@ -2300,6 +2871,27 @@ const configShardusEndpoints = (): void => {
  *    #### ##    ##    ##    ######## ##     ## ##    ## ##     ## ########       ##    ##     ##
  */
 
+/**
+ * Applies an internal transaction to the given wrapped states and returns an apply response.
+ *
+ * @param tx - The internal transaction to be applied.
+ * @param wrappedStates - The current state of the wrapped accounts.
+ * @param txTimestamp - The timestamp of the transaction.
+ * @returns A promise that resolves to a ShardusTypes.ApplyResponse object.
+ *
+ * The function handles different types of internal transactions:
+ * - (SetGlobalCodeBytes has been removed - was deprecated)
+ * - `InitNetwork`: Initializes the network account and optionally creates an internal transaction receipt.
+ * - `ChangeConfig`: Schedules a configuration change to be applied at a future cycle and optionally creates an internal transaction receipt.
+ * - `ApplyChangeConfig`: Applies a scheduled configuration change to the network account and optionally creates an internal transaction receipt.
+ * - `ChangeNetworkParam`: Schedules a network parameter change to be applied at a future cycle and optionally creates an internal transaction receipt.
+ * - `ApplyNetworkParam`: Applies a scheduled network parameter change to the network account and optionally creates an internal transaction receipt.
+ * - `SetCertTimeTx`: Applies a certificate time transaction.
+ * - `InitRewardTimes`: Initializes reward times.
+ * - `ClaimReward`: Applies a claim reward transaction.
+ * - `Penalty`: Applies a penalty transaction.
+ * - `TransferFromSecureAccount`: Applies a transfer from a secure account transaction.
+ */
 async function applyInternalTx(
   tx: InternalTx,
   wrappedStates: WrappedStates,
@@ -2308,27 +2900,7 @@ async function applyInternalTx(
   const txId = generateTxId(tx)
   const applyResponse: ShardusTypes.ApplyResponse = shardus.createApplyResponse(txId, txTimestamp)
   const internalTx = tx as InternalTx
-  if (internalTx.internalTXType === InternalTXType.SetGlobalCodeBytes) {
-    // eslint-disable-next-line security/detect-object-injection
-    const wrappedEVMAccount: WrappedEVMAccount = wrappedStates[internalTx.from].data
-    //just update the timestamp?
-    wrappedEVMAccount.timestamp = txTimestamp
-    //I think this will naturally accomplish the goal of the global update.
-
-    //need to run this to fix buffer types after serialization
-    fixDeserializedWrappedEVMAccount(wrappedEVMAccount)
-    if (ShardeumFlags.supportInternalTxReceipt) {
-      createInternalTxReceipt(
-        shardus,
-        applyResponse,
-        internalTx,
-        networkAccount,
-        networkAccount,
-        txTimestamp,
-        txId
-      )
-    }
-  }
+  // SetGlobalCodeBytes case removed - deprecated flag
 
   if (internalTx.internalTXType === InternalTXType.InitNetwork) {
     // eslint-disable-next-line security/detect-object-injection
@@ -2349,15 +2921,7 @@ async function applyInternalTx(
       network.timestamp = txTimestamp
     }
     if (ShardeumFlags.supportInternalTxReceipt) {
-      createInternalTxReceipt(
-        shardus,
-        applyResponse,
-        internalTx,
-        networkAccount,
-        networkAccount,
-        txTimestamp,
-        txId
-      )
+      createInternalTxReceipt(shardus, applyResponse, internalTx, networkAccount, networkAccount, txTimestamp, txId)
     }
     /* prettier-ignore */ if (logFlags.important_as_error) console.log(`init_network NETWORK_ACCOUNT: ${Utils.safeStringify(network)}`)
     /* prettier-ignore */ if (logFlags.important_as_error) shardus.log('Applied init_network transaction', network)
@@ -2391,12 +2955,6 @@ async function applyInternalTx(
       change: { cycle: changeOnCycle, change: Utils.safeJsonParse(internalTx.config) },
     }
 
-    //value = shardus.signAsNode(value)
-
-    const ourAppDefinedData = applyResponse.appDefinedData as OurAppDefinedData
-    // network will consens that this is the correct value
-    ourAppDefinedData.globalMsg = { address: networkAccount, value, when, source: value.from }
-
     // if (ShardeumFlags.useAccountWrites) {
     //   /* eslint-disable security/detect-object-injection */
     //   const networkAccountCopy = wrappedStates[networkAccount]
@@ -2422,16 +2980,31 @@ async function applyInternalTx(
     //   network.timestamp = txTimestamp
     //   devAccount.timestamp = txTimestamp
     // }
+
+    // eslint-disable-next-line security/detect-object-injection
+    const addressHash = wrappedStates[networkAccount].stateId
+    // eslint-disable-next-line security/detect-object-injection
+
+    // Create a copy of the network account to apply modifications and determine the resulting state.
+    const networkAccountCopy = wrappedStates[networkAccount]
+    networkAccountCopy.data.timestamp = when
+    networkAccountCopy.data.listOfChanges.push(value.change)
+    const wrappedChangedAccount = WrappedEVMAccountFunctions._shardusWrappedAccount(networkAccountCopy.data)
+    //value = wrappedChangedAccount
+    const afterStateHash = wrappedChangedAccount.stateId // this is the hash of the network account after it has been modified with a change
+
+    const ourAppDefinedData = applyResponse.appDefinedData as OurAppDefinedData
+    // network will consens that this is the correct value
+    ourAppDefinedData.globalMsg = {
+      address: networkAccount,
+      addressHash,
+      value,
+      when,
+      source: value.from,
+      afterStateHash: afterStateHash,
+    }
     if (ShardeumFlags.supportInternalTxReceipt) {
-      createInternalTxReceipt(
-        shardus,
-        applyResponse,
-        internalTx,
-        internalTx.from,
-        networkAccount,
-        txTimestamp,
-        txId
-      )
+      createInternalTxReceipt(shardus, applyResponse, internalTx, internalTx.from, networkAccount, txTimestamp, txId)
     }
     /* prettier-ignore */ if (logFlags.important_as_error) console.log('Applied change_config tx')
     /* prettier-ignore */ if (logFlags.important_as_error) shardus.log('Applied change_config tx')
@@ -2460,15 +3033,7 @@ async function applyInternalTx(
     /* prettier-ignore */ if (logFlags.important_as_error) console.log(`Applied CHANGE_CONFIG GLOBAL transaction: ${Utils.safeStringify(network)}`)
     /* prettier-ignore */ if (logFlags.important_as_error) shardus.log('Applied CHANGE_CONFIG GLOBAL transaction', Utils.safeStringify(network))
     if (ShardeumFlags.supportInternalTxReceipt) {
-      createInternalTxReceipt(
-        shardus,
-        applyResponse,
-        internalTx,
-        internalTx.from,
-        networkAccount,
-        txTimestamp,
-        txId
-      )
+      createInternalTxReceipt(shardus, applyResponse, internalTx, internalTx.from, networkAccount, txTimestamp, txId)
     }
   }
   if (internalTx.internalTXType === InternalTXType.ChangeNetworkParam) {
@@ -2493,20 +3058,30 @@ async function applyInternalTx(
       change: { cycle: changeOnCycle, change: {}, appData: Utils.safeJsonParse(internalTx.config) },
     }
 
+    // eslint-disable-next-line security/detect-object-injection
+    const addressHash = wrappedStates[networkAccount].stateId
+    // eslint-disable-next-line security/detect-object-injection
+
+    // Create a copy of the network account to apply modifications and determine the resulting state.
+    const networkAccountCopy = wrappedStates[networkAccount]
+    networkAccountCopy.data.timestamp = when
+    networkAccountCopy.data.listOfChanges.push(value.change)
+    const wrappedChangedAccount = WrappedEVMAccountFunctions._shardusWrappedAccount(networkAccountCopy.data)
+    //value = wrappedChangedAccount
+    const afterStateHash = wrappedChangedAccount.stateId // this is the hash of the network account after it has been modified with a change
+
     const ourAppDefinedData = applyResponse.appDefinedData as OurAppDefinedData
     // network will consens that this is the correct value
-    ourAppDefinedData.globalMsg = { address: networkAccount, value, when, source: value.from }
-
+    ourAppDefinedData.globalMsg = {
+      address: networkAccount,
+      addressHash,
+      value,
+      when,
+      source: value.from,
+      afterStateHash: afterStateHash,
+    }
     if (ShardeumFlags.supportInternalTxReceipt) {
-      createInternalTxReceipt(
-        shardus,
-        applyResponse,
-        internalTx,
-        internalTx.from,
-        networkAccount,
-        txTimestamp,
-        txId
-      )
+      createInternalTxReceipt(shardus, applyResponse, internalTx, internalTx.from, networkAccount, txTimestamp, txId)
     }
     /* prettier-ignore */ if (logFlags.important_as_error) console.log('Applied change_network_param tx')
     /* prettier-ignore */ if (logFlags.important_as_error) shardus.log('Applied change_network_param tx')
@@ -2533,20 +3108,12 @@ async function applyInternalTx(
       network.listOfChanges.push(internalTx.change)
     }
     if (ShardeumFlags.supportInternalTxReceipt) {
-      createInternalTxReceipt(
-        shardus,
-        applyResponse,
-        internalTx,
-        internalTx.from,
-        networkAccount,
-        txTimestamp,
-        txId
-      )
+      createInternalTxReceipt(shardus, applyResponse, internalTx, internalTx.from, networkAccount, txTimestamp, txId)
     }
     /* prettier-ignore */ if (logFlags.important_as_error) console.log(`Applied CHANGE_NETWORK_PARAM GLOBAL transaction: ${Utils.safeStringify(network)}`)
     /* prettier-ignore */ if (logFlags.important_as_error) shardus.log('Applied CHANGE_NETWORK_PARAM GLOBAL transaction', Utils.safeStringify(network))
   }
-  if (internalTx.internalTXType === InternalTXType.SetCertTime) {
+  if (isSetCertTimeTx(internalTx)) {
     const setCertTimeTx = internalTx as SetCertTime
     applySetCertTimeTx(shardus, setCertTimeTx, wrappedStates, txId, txTimestamp, applyResponse)
   }
@@ -2556,19 +3123,40 @@ async function applyInternalTx(
   }
   if (internalTx.internalTXType === InternalTXType.ClaimReward) {
     const claimRewardTx = internalTx as ClaimRewardTX
-    applyClaimRewardTx(
-      shardus,
-      claimRewardTx,
-      wrappedStates,
-      txId,
-      txTimestamp,
-      applyResponse,
-      mustUseAdminCert
-    )
+    try {
+      await applyClaimRewardTx(
+        shardus,
+        claimRewardTx,
+        wrappedStates,
+        txId,
+        txTimestamp,
+        applyResponse,
+        isAdminCertUnexpired
+      )
+    } catch (error) {
+      /* prettier-ignore */ if (logFlags.error) console.error('Error in applyClaimRewardTX', error)
+      shardus.applyResponseSetFailed(
+        applyResponse,
+        `applyClaimRewardTX failed for nominee: ${claimRewardTx.nominee}, reason: ${error?.message ?? error}`
+      )
+    }
   }
   if (internalTx.internalTXType === InternalTXType.Penalty) {
     const penaltyTx = internalTx as PenaltyTX
-    applyPenaltyTX(shardus, penaltyTx, wrappedStates, txId, txTimestamp, applyResponse)
+    try {
+      await applyPenaltyTX(shardus, penaltyTx, wrappedStates, txId, txTimestamp, applyResponse)
+    } catch (error) {
+      /* prettier-ignore */ if (logFlags.error) console.error('Error in applyPenaltyTX', error)
+      shardus.applyResponseSetFailed(
+        applyResponse,
+        `applyPenaltyTX failed for reportedNode: ${penaltyTx.reportedNodePublickKey}, reason: ${
+          error?.message ?? error
+        }`
+      )
+    }
+  }
+  if (internalTx.internalTXType === InternalTXType.TransferFromSecureAccount) {
+    await applyTransferFromSecureAccount(internalTx, txId, txTimestamp, wrappedStates, shardus, applyResponse)
   }
   return applyResponse
 }
@@ -2584,6 +3172,7 @@ export const createInternalTxReceipt = (
   amountSpent = bigIntToHex(BigInt(0)),
   rewardAmount?: bigint,
   penaltyAmount?: bigint,
+  secureAccountName?: string
 ): void => {
   const blockForReceipt = getOrCreateBlockFromTimestamp(txTimestamp)
   const blockNumberForTx = blockForReceipt.header.number.toString()
@@ -2609,7 +3198,9 @@ export const createInternalTxReceipt = (
     internalTx: { ...internalTx, sign: null },
     ...(rewardAmount !== undefined && { rewardAmount }),
     ...(penaltyAmount !== undefined && { penaltyAmount }),
+    ...(secureAccountName !== undefined && { secureAccountName }),
   }
+
   const wrappedReceiptAccount = {
     timestamp: txTimestamp,
     ethAddress: '0x' + txId,
@@ -2618,17 +3209,11 @@ export const createInternalTxReceipt = (
     readableReceipt,
     amountSpent,
     txId: txId,
-    accountType: ShardeumFlags.addInternalTxReceiptAccount
-      ? AccountType.InternalTxReceipt
-      : AccountType.Receipt,
+    accountType: ShardeumFlags.addInternalTxReceiptAccount ? AccountType.InternalTxReceipt : AccountType.Receipt,
     txFrom: readableReceipt.from,
   }
   const receiptShardusAccount = WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedReceiptAccount)
-  shardus.applyResponseAddReceiptData(
-    applyResponse,
-    receiptShardusAccount,
-    crypto.hashObj(receiptShardusAccount)
-  )
+  shardus.applyResponseAddReceiptData(applyResponse, receiptShardusAccount, crypto.hashObj(receiptShardusAccount))
 }
 
 async function applyDebugTx(
@@ -2662,28 +3247,6 @@ async function applyDebugTx(
   /* eslint-enable security/detect-object-injection */
 }
 
-function setGlobalCodeByteUpdate(
-  txTimestamp: number,
-  wrappedEVMAccount: WrappedEVMAccount,
-  applyResponse: ShardusTypes.ApplyResponse
-): void {
-  const globalAddress = getAccountShardusAddress(wrappedEVMAccount)
-  const when = txTimestamp + 1000 * 10
-  const value = {
-    isInternalTx: true,
-    internalTXType: InternalTXType.SetGlobalCodeBytes,
-    // type: 'apply_code_bytes', //extra, for debug
-    timestamp: when,
-    accountData: wrappedEVMAccount,
-    from: globalAddress,
-  }
-
-  //value = shardus.signAsNode(value)
-
-  const ourAppDefinedData = applyResponse.appDefinedData as OurAppDefinedData
-  ourAppDefinedData.globalMsg = { address: globalAddress, value, when, source: globalAddress }
-}
-
 async function _transactionReceiptPass(
   tx,
   txId: string,
@@ -2702,11 +3265,7 @@ async function _transactionReceiptPass(
   }
 
   if (appReceiptData) {
-    const dataId = toShardusAddressWithKey(
-      appReceiptData.data.readableReceipt.transactionHash,
-      '',
-      AccountType.Receipt
-    )
+    const dataId = toShardusAddressWithKey(appReceiptData.data.readableReceipt.transactionHash, '', AccountType.Receipt)
     await shardus.sendCorrespondingCachedAppData(
       'receipt',
       dataId,
@@ -2719,12 +3278,11 @@ async function _transactionReceiptPass(
 
   //If this apply response has a global message defined then call setGlobal()
   if (ourAppDefinedData.globalMsg) {
-    const { address, value, when, source } = ourAppDefinedData.globalMsg
+    const { address, addressHash, value, when, source, afterStateHash } = ourAppDefinedData.globalMsg
     //delete value.sign
-    shardus.setGlobal(address, value, when, source)
+    shardus.setGlobal(address, addressHash, value, when, source, afterStateHash)
     if (ShardeumFlags.VerboseLogs) {
-      const tx = { address, value, when, source }
-      const txHash = generateTxId(tx)
+      const txHash = generateTxId(value)
       console.log(`transactionReceiptPass setglobal: ${txHash} ${Utils.safeStringify(tx)}  `)
     }
   }
@@ -2734,8 +3292,7 @@ async function _transactionReceiptPass(
       nodeAccount = wrappedStates[tx.reportedNodePublickKey].data as NodeAccount2
 
     if (isLowStake(nodeAccount)) {
-      if (ShardeumFlags.VerboseLogs)
-        console.log(`isLowStake for nodeAccount ${nodeAccount.id}: true`, nodeAccount)
+      if (ShardeumFlags.VerboseLogs) console.log(`isLowStake for nodeAccount ${nodeAccount.id}: true`, nodeAccount)
       const latestCycles = shardus.getLatestCycles()
       const currentCycle = latestCycles[0]
       if (!currentCycle) {
@@ -2774,7 +3331,7 @@ const getNetworkAccount = async (): Promise<ShardusTypes.WrappedData> => {
   return account
 }
 
-const createNetworkAccount = async (
+export const createNetworkAccount = async (
   accountId: string,
   config: Config,
   isFirstSeed: boolean
@@ -2810,6 +3367,7 @@ const createNetworkAccount = async (
     next: {},
     hash: '',
     timestamp: 0,
+    mode: config.server.mode as ServerMode,
   }
   account.hash = WrappedEVMAccountFunctions._calculateAccountHash(account)
   /* prettier-ignore */ if (logFlags.important_as_error) console.log('INITIAL_HASH: ', account.hash)
@@ -2823,6 +3381,7 @@ const createNodeAccount2 = (accountId: string): NodeAccount2 => {
     timestamp: 0,
     nominator: '',
     stakeLock: BigInt(0),
+    stakeTimestamp: 0,
     reward: BigInt(0),
     rewardStartTime: 0,
     rewardEndTime: 0,
@@ -2837,6 +3396,7 @@ const createNodeAccount2 = (accountId: string): NodeAccount2 => {
       isShardeumRun: false,
     },
     rewarded: false,
+    rewardRate: BigInt(0),
   }
   WrappedEVMAccountFunctions.updateEthAccountHash(nodeAccount)
   return nodeAccount
@@ -2858,21 +3418,17 @@ const getOrCreateBlockFromTimestamp = (timestamp: number, scheduleNextBlock = fa
   if (latestCycles == null || latestCycles.length === 0) return
   const cycle = latestCycles[0]
 
-  if (ShardeumFlags.extraTxTime && !scheduleNextBlock)
-    timestamp = timestamp + ShardeumFlags.extraTxTime * 1000
+  if (ShardeumFlags.extraTxTime && !scheduleNextBlock) timestamp = timestamp + ShardeumFlags.extraTxTime * 1000
 
   const cycleStart = (cycle.start + cycle.duration) * 1000
   const timeElapsed = timestamp - cycleStart
   const decimal = timeElapsed / (cycle.duration * 1000)
   const numBlocksPerCycle = cycle.duration / ShardeumFlags.blockProductionRate
-  const blockNumber = Math.floor(
-    ShardeumFlags.initialBlockNumber + (cycle.counter + 1 + decimal) * numBlocksPerCycle
-  )
+  const blockNumber = Math.floor(ShardeumFlags.initialBlockNumber + (cycle.counter + 1 + decimal) * numBlocksPerCycle)
   const newBlockTimestampInSecond =
     cycle.start +
     cycle.duration +
-    (blockNumber - ShardeumFlags.initialBlockNumber - (cycle.counter + 1) * 10) *
-      ShardeumFlags.blockProductionRate
+    (blockNumber - ShardeumFlags.initialBlockNumber - (cycle.counter + 1) * 10) * ShardeumFlags.blockProductionRate
   const newBlockTimestamp = newBlockTimestampInSecond * 1000
   if (ShardeumFlags.VerboseLogs) {
     console.log('Cycle counter vs derived blockNumber', cycle.counter, blockNumber)
@@ -2890,6 +3446,34 @@ const getOrCreateBlockFromTimestamp = (timestamp: number, scheduleNextBlock = fa
   return block
 }
 
+function validateTransactionFee(tx: any, blockBaseFee: bigint) {
+  // Skip for pre-London hardforks
+  if (!tx.common.isActivatedEIP(1559)) return
+
+  if (tx.type === TransactionType.FeeMarketEIP1559) {
+    // EIP-1559: Ensure maxFeePerGas >= baseFee
+    if (tx.maxFeePerGas < blockBaseFee) {
+      throw new Error(
+        `Transaction's maxFeePerGas (${tx.maxFeePerGas}) is less than the block's baseFeePerGas (${blockBaseFee})`
+      )
+    }
+  }
+  // Legacy (0) and EIP-2930 (1): DO NOT enforce baseFee
+}
+
+function buildTransactionForEstimation(txData: any, common: any) {
+  if ('maxFeePerGas' in txData) {
+    // EIP-1559 transaction
+    return TransactionFactory.fromTxData({ ...txData, type: TransactionType.FeeMarketEIP1559 }, { common })
+  } else if ('accessList' in txData) {
+    // EIP-2930 transaction
+    return TransactionFactory.fromTxData({ ...txData, type: TransactionType.AccessListEIP2930 }, { common })
+  } else {
+    // Legacy transaction
+    return TransactionFactory.fromTxData({ ...txData, type: TransactionType.Legacy }, { common })
+  }
+}
+
 async function estimateGas(
   injectedTx: { from: string; maxFeePerGas: string; gas: number } & LegacyTxData
 ): Promise<{ estimateGas: string }> {
@@ -2904,17 +3488,16 @@ async function estimateGas(
       // If no gas limit is specified use the last block gas limit as an upper bound.
       // injectedTx.gas = blockForTx.header.gasLimit.div(new BN(10).pow(new BN(8))) as any
       // injectedTx.gasLimit = blockForTx.header.gasLimit.div(new BN(10).pow(new BN(8))) as any
-      injectedTx.gasLimit = blockForTx.header.gasLimit
+      if (blockForTx && blockForTx.header) {
+        injectedTx.gasLimit = blockForTx.header.gasLimit
+      } else {
+        injectedTx.gasLimit = MAX_GASLIMIT
+      }
     } else {
       injectedTx.gasLimit = BigInt(injectedTx.gas)
     }
   } catch (error) {
     if (ShardeumFlags.VerboseLogs) console.log('Injected tx without gasLimit', error)
-    injectedTx.gasLimit = BigInt('0x1C9C380') // 30 M Gas
-  }
-
-  // we set this max gasLimit to prevent DDOS attacks with high gasLimits
-  if (injectedTx.gasLimit > MAX_GASLIMIT) {
     injectedTx.gasLimit = MAX_GASLIMIT
   }
 
@@ -2923,20 +3506,49 @@ async function estimateGas(
     injectedTx.gasLimit = MAX_GASLIMIT
   }
 
+  // we set this max gasLimit to prevent DDOS attacks with high gasLimits
+  if (injectedTx.gasLimit > MAX_GASLIMIT) {
+    injectedTx.gasLimit = MAX_GASLIMIT
+  }
+
+  // Calculate a reasonable gas price for estimation
+  const networkAccount = await AccountsStorage.getCachedNetworkAccount()
+  const estimationGasPrice = calculateGasPrice(
+    ShardeumFlags.baselineTxFee,
+    ShardeumFlags.baselineTxGasUsage,
+    networkAccount
+  )
   const txData = {
     ...injectedTx,
-    gasLimit: injectedTx.gasLimit ? injectedTx.gasLimit : blockForTx.header.gasLimit,
+    gasLimit: injectedTx.gasLimit
+      ? injectedTx.gasLimit
+      : blockForTx && blockForTx.header
+      ? blockForTx.header.gasLimit
+      : MAX_GASLIMIT,
+    gasPrice: estimationGasPrice,
   }
 
-  const transaction: LegacyTransaction | AccessListEIP2930Transaction =
-    TransactionFactory.fromTxData<TransactionType.Legacy>(txData)
+  const customCommon = Common.custom(
+    { chainId: ShardeumFlags.ChainID, networkId: ShardeumFlags.ChainID, name: 'shardeum' },
+    { baseChain: 'mainnet' }
+  )
+
+  const transaction = buildTransactionForEstimation(txData, customCommon)
+
+  if (blockForTx && blockForTx.header) {
+    validateTransactionFee(transaction, blockForTx.header.baseFeePerGas)
+  }
+
   if (ShardeumFlags.VerboseLogs) console.log(`parsed tx`, transaction)
 
   const from = injectedTx.from !== undefined ? Address.fromString(injectedTx.from) : Address.zero()
 
-  const caShardusAddress = transaction.to
-    ? toShardusAddress(transaction.to.toString(), AccountType.Account)
-    : null
+  const caShardusAddress = transaction.to ? toShardusAddress(transaction.to.toString(), AccountType.Account) : null
+
+  if (isStakingEVMTx(transaction)) {
+    const baseFee = transaction.getBaseFee()
+    return { estimateGas: bigIntToHex(baseFee) }
+  }
 
   if (caShardusAddress != null) {
     const accountIsRemote = isServiceMode() ? false : shardus.isAccountRemote(caShardusAddress)
@@ -2952,7 +3564,7 @@ async function estimateGas(
           originalInjectedTx
         )
         /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('EstimateGas response from node', consensusNode.externalPort, postResp.body)
-        if (postResp.body != null && postResp.body != '' && postResp.body.estimateGas != null) {
+        if (postResp != null && postResp.body != null && postResp.body != '' && postResp.body.estimateGas != null) {
           const estimateResultFromNode = postResp.body.estimateGas
 
           /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`Node is in remote shard: gotResp:`, estimateResultFromNode)
@@ -2984,7 +3596,7 @@ async function estimateGas(
 
   const fakeAccountData = {
     nonce: 0,
-    balance: oneSHM * BigInt(100), // 100 SHM.  This is a temporary account that will never exist.
+    balance: BigInt(0),
   }
   const fakeAccount = Account.fromAccountData(fakeAccountData)
   if (callerAccount == null) {
@@ -3004,6 +3616,46 @@ async function estimateGas(
     callerAccount ? callerAccount.account : fakeAccount
   )
 
+  if (transaction.to && caShardusAddress) {
+    const contractAccount = await AccountsStorage.getAccount(caShardusAddress)
+
+    if (ShardeumFlags.VerboseLogs) {
+      console.log(
+        `EstimateGas: Loading contract account for ${transaction.to.toString()}`,
+        contractAccount ? 'found' : 'not found'
+      )
+    }
+    if (contractAccount && contractAccount.account) {
+      preRunTxState._transactionState.insertFirstAccountReads(transaction.to, contractAccount.account)
+    }
+
+    // Load contract code if contract has code
+    if (contractAccount && contractAccount.account && contractAccount.account.codeHash) {
+      const codeHash = contractAccount.account.codeHash
+      const codeHashHex = bytesToHex(codeHash)
+
+      if (codeHashHex !== KECCAK256_NULL_S) {
+        const contractCodeAddress = toShardusAddressWithKey(
+          transaction.to.toString(),
+          codeHashHex,
+          AccountType.ContractCode
+        )
+        const contractCode = await AccountsStorage.getAccount(contractCodeAddress)
+
+        if (ShardeumFlags.VerboseLogs) {
+          console.log(
+            `EstimateGas: Loading contract code for ${transaction.to.toString()}`,
+            contractCode ? 'found' : 'not found',
+            contractCode?.codeByte ? 'has bytecode' : 'no bytecode'
+          )
+        }
+        if (contractCode && contractCode.codeByte) {
+          preRunTxState._transactionState.insertFirstContractBytesReads(transaction.to, contractCode.codeByte)
+        }
+      }
+    }
+  }
+
   const customEVM = new EthereumVirtualMachine({
     common: evmCommon,
     stateManager: preRunTxState,
@@ -3018,15 +3670,12 @@ async function estimateGas(
   // EVM.evm.journal.stateManager = preRunTxState
 
   if (!isInSenderCache(txId)) {
-    nestedCountersInstance.countEvent(
-      'shardeum-endpoints',
-      `tx in senderTxCache evicted before EVM processing`
-    )
+    nestedCountersInstance.countEvent('shardeum-endpoints', `tx in senderTxCache evicted before EVM processing`)
   }
 
   let runTxResult
   try {
-      runTxResult = await EVM.runTx(
+    runTxResult = await EVM.runTx(
       {
         block: blocks[latestBlock],
         tx: transaction,
@@ -3037,24 +3686,42 @@ async function estimateGas(
       customEVM,
       txId
     )
-  } finally{
+  } finally {
     customEVM.cleanUp()
   }
 
-  if (ShardeumFlags.VerboseLogs) console.log('Predicted gasUsed', runTxResult.totalGasSpent)
+  if (ShardeumFlags.VerboseLogs) {
+    console.log('EstimateGas: Results:', {
+      totalGasSpent: runTxResult.totalGasSpent,
+      executionGasUsed: runTxResult.execResult.executionGasUsed,
+      gasRefund: runTxResult.gasRefund,
+      baseFee: transaction.getBaseFee(),
+      logs: runTxResult.execResult.logs?.length || 0,
+      createdAddresses: runTxResult.execResult.createdAddresses?.size || 0,
+    })
+  }
 
   if (runTxResult.execResult.exceptionError) {
     if (ShardeumFlags.VerboseLogs) console.log('Execution Error:', runTxResult.execResult.exceptionError)
-    throw new Error(runTxResult.execResult.exceptionError)
+    throw new Error(runTxResult.execResult.exceptionError.error)
   }
 
   if (!isValid) {
     removeTxFromSenderCache(txId)
   }
-  // For the estimate, we add the gasRefund to the gasUsed because gasRefund is subtracted after execution.
-  // That can lead to higher gasUsed during execution than the actual gasUsed
-  const estimate = runTxResult.totalGasSpent + (runTxResult.execResult.gasRefund ?? BigInt(0))
-  return { estimateGas: bigIntToHex(estimate) }
+  const estimate = runTxResult.totalGasSpent // already refund-capped
+
+  // Add a 10% buffer on top of cold access adjustments
+  const estimateWithBuffer = (estimate * BigInt(110)) / BigInt(100)
+
+  if (ShardeumFlags.VerboseLogs) {
+    console.log('EstimateGas: Final calculation:', {
+      baseEstimate: estimate,
+      finalWithBuffer: estimateWithBuffer,
+    })
+  }
+
+  return { estimateGas: bigIntToHex(estimateWithBuffer) }
 }
 
 type CodeHashObj = { codeHash: string; contractAddress: string }
@@ -3068,57 +3735,72 @@ async function generateAccessList(
   failedAccessList?: boolean
   accessList: any[]
   codeHashes: CodeHashObj[]
+  failureReason?: string
 }> {
   try {
     const transaction = getTransactionObj(injectedTx)
-    const caShardusAddress = transaction.to
-      ? toShardusAddress(transaction.to.toString(), AccountType.Account)
-      : null
+    const caShardusAddress = transaction.to ? toShardusAddress(transaction.to.toString(), AccountType.Account) : null
 
     if (caShardusAddress != null) {
-      /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log('Generating accessList to ', transaction.to.toString(), caShardusAddress)
+      /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log('Generating accessList to ', transaction.to.toString(), caShardusAddress, " caller: ", caller)
 
       const address = caShardusAddress
       const accountIsRemote = isServiceMode() ? false : shardus.isAccountRemote(address)
       //ShardeumFlags.debugLocalAALG === false means that we will skip the remote attempt and run it locally
       if (accountIsRemote && ShardeumFlags.debugLocalAALG === false) {
-        const consensusNode = shardus.getRandomConsensusNodeForAccount(address)
-        /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log(`Node is in remote shard: ${consensusNode?.externalIp}:${consensusNode?.externalPort}`)
-        if (consensusNode != null) {
-          /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log(`Node is in remote shard: requesting`)
+        let success = false
+        let retry = 0
+        while (success === false && retry < ShardeumFlags.numberOfAccessListRetry) {
+          retry++
+          const consensusNode = shardus.getRandomConsensusNodeForAccount(address)
+          /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log(`Node is in remote shard: ${consensusNode?.externalIp}:${consensusNode?.externalPort}`)
+          if (consensusNode != null) {
+            /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log(`Node is in remote shard: requesting ${consensusNode.externalIp} ${consensusNode.externalPort} count: ${retry}`)
 
-          const postResp = await _internalHackPostWithResp(
-            `${consensusNode.externalIp}:${consensusNode.externalPort}/contract/accesslist-warmup`,
-            { injectedTx, warmupList }
-          )
-          /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log('Accesslist response from node', consensusNode.externalPort, postResp.body)
-          if (postResp.body != null && postResp.body != '' && postResp.body.accessList != null) {
-            /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log(`Node is in remote shard: gotResp:${Utils.safeStringify(postResp.body)}`)
-            if (Array.isArray(postResp.body.accessList) && postResp.body.accessList.length > 0) {
-              /* prettier-ignore */ nestedCountersInstance.countEvent('accesslist', `remote shard accessList: ${postResp.body.accessList.length} items, success: ${postResp.body.failedAccessList != true}`)
-              let failed = postResp.body.failedAccessList
-              if (postResp.body.codeHashes == null || postResp.body.codeHashes.length == 0) {
-                failed = true
+            const postResp = await _internalHackPostWithResp(
+              `${consensusNode.externalIp}:${consensusNode.externalPort}/contract/accesslist-warmup`,
+              { injectedTx, warmupList }
+            )
+            /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log('Accesslist response from node', consensusNode.externalPort, postResp.body)
+            if (postResp != null && postResp.body != null && postResp.body != '' && postResp.body.accessList != null) {
+              /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log(`Node is in remote shard: gotResp:${Utils.safeStringify(postResp.body)}`)
+              if (Array.isArray(postResp.body.accessList) && postResp.body.accessList.length > 0) {
+                /* prettier-ignore */ nestedCountersInstance.countEvent('accesslist', `remote shard accessList: ${postResp.body.accessList.length} items, success: ${postResp.body.failedAccessList != true}`)
+                let failed = postResp.body.failedAccessList
+                if (postResp.body.codeHashes == null || postResp.body.codeHashes.length == 0) {
+                  failed = true
+                }
+                if (failed === false) success = true
+                return {
+                  accessList: postResp.body.accessList,
+                  shardusMemoryPatterns: postResp.body.shardusMemoryPatterns,
+                  codeHashes: postResp.body.codeHashes,
+                  failedAccessList: failed,
+                }
+              } else {
+                nestedCountersInstance.countEvent('accesslist', `remote shard accessList: empty`)
               }
-              return {
-                accessList: postResp.body.accessList,
-                shardusMemoryPatterns: postResp.body.shardusMemoryPatterns,
-                codeHashes: postResp.body.codeHashes,
-                failedAccessList: failed,
-              }
-            } else {
-              nestedCountersInstance.countEvent('accesslist', `remote shard accessList: empty`)
-              return { accessList: [], shardusMemoryPatterns: null, codeHashes: [], failedAccessList: true }
             }
+          } else {
+            nestedCountersInstance.countEvent('accesslist', `remote shard found no consensus node`)
+            /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log(`Node is in remote shard: consensusNode = null`)
           }
-        } else {
-          nestedCountersInstance.countEvent('accesslist', `remote shard found no consensus node`)
-          /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log(`Node is in remote shard: consensusNode = null`)
-          return { accessList: [], shardusMemoryPatterns: null, codeHashes: [], failedAccessList: true }
+        }
+        nestedCountersInstance.countEvent('accesslist', `give up after ${ShardeumFlags.numberOfAccessListRetry} tries`)
+        /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log(`AccessList: give up after ${ShardeumFlags.numberOfAccessListRetry} tries`)
+        return {
+          accessList: [],
+          shardusMemoryPatterns: null,
+          codeHashes: [],
+          failedAccessList: true,
+          failureReason: `Remote shard access list generation failed after ${ShardeumFlags.numberOfAccessListRetry} retries`,
         }
       } else {
         /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log(`Node is in remote shard: false`)
       }
+    } else {
+      /* prettier-ignore */ if (logFlags.dapp_verbose || logFlags.aalg) console.log(`caShardusAddress == null, this is probably a deploy`, transaction.to)
+      nestedCountersInstance.countEvent('accesslist', `caShardusAddress == null, this is probably a deploy`)
     }
 
     const txId = generateTxId(injectedTx)
@@ -3129,7 +3811,7 @@ async function generateAccessList(
     let callerAccount = await AccountsStorage.getAccount(callerShardusAddress)
     const fakeAccountData = {
       nonce: 0,
-      balance: oneSHM * BigInt(100), // 100 SHM.  This is a temporary account that will never exist.
+      balance: BigInt(0),
     }
     const fakeAccount = Account.fromAccountData(fakeAccountData)
     if (callerAccount == null) {
@@ -3181,7 +3863,9 @@ async function generateAccessList(
         //TODO: tie into code bytes cache! should be a pre-fetch
 
         //promises.push(shardus.getLocalOrRemoteAccount(shardusAddr, {useRICache:true}))
-        fetchAndCacheAccountData(shardusAddr, warmupCache, warmupStats, true, txId, AccountType.ContractCode)
+        fireAndForget(() =>
+          fetchAndCacheAccountData(shardusAddr, warmupCache, warmupStats, true, txId, AccountType.ContractCode)
+        )
       }
       for (const accesListTuple of warmupList.accessList) {
         const contractAddress = accesListTuple[0]
@@ -3189,28 +3873,21 @@ async function generateAccessList(
 
         const shardusContractAddr = toShardusAddress(contractAddress, AccountType.Account)
         //promises.push(shardus.getLocalOrRemoteAccount(shardusContractAddr))
-        fetchAndCacheAccountData(
-          shardusContractAddr,
-          warmupCache,
-          warmupStats,
-          false,
-          txId,
-          AccountType.Account
+        fireAndForget(() =>
+          fetchAndCacheAccountData(shardusContractAddr, warmupCache, warmupStats, false, txId, AccountType.Account)
         )
         for (const storageAddr of storageArray) {
-          const shardusStorageAddr = toShardusAddressWithKey(
-            contractAddress,
-            storageAddr,
-            AccountType.ContractStorage
-          )
+          const shardusStorageAddr = toShardusAddressWithKey(contractAddress, storageAddr, AccountType.ContractStorage)
           //promises.push(shardus.getLocalOrRemoteAccount(shardusStorageAddr))
-          fetchAndCacheAccountData(
-            shardusStorageAddr,
-            warmupCache,
-            warmupStats,
-            false,
-            txId,
-            AccountType.ContractStorage
+          fireAndForget(() =>
+            fetchAndCacheAccountData(
+              shardusStorageAddr,
+              warmupCache,
+              warmupStats,
+              false,
+              txId,
+              AccountType.ContractStorage
+            )
           )
         }
       }
@@ -3232,6 +3909,8 @@ async function generateAccessList(
 
     if (warmupList != null) {
       /* prettier-ignore */ if (logFlags.aalg) console.log(`warmup results, before:`, caller, txId, JSON.stringify(warmupStats, null, 2))
+    } else {
+      /* prettier-ignore */ if (logFlags.aalg) console.log(`warmup results, before: no warmupList`, caller, txId)
     }
 
     const customEVM = new EthereumVirtualMachine({
@@ -3244,15 +3923,26 @@ async function generateAccessList(
 
     if (transaction == null) {
       nestedCountersInstance.countEvent('accesslist', 'transaction is null')
-      return { accessList: [], shardusMemoryPatterns: null, codeHashes: [] }
+      return {
+        accessList: [],
+        shardusMemoryPatterns: null,
+        codeHashes: [],
+        failedAccessList: true,
+        failureReason: 'Transaction object is null',
+      }
     }
     const txStart = Date.now()
 
     let runTxResult
-    try{
+    try {
+      let latestBlockForAccessList = blocks[latestBlock]
+      if (ShardeumFlags.useFutureBlockForAccessList) {
+        latestBlockForAccessList = getOrCreateBlockFromTimestamp(shardeumGetTime() + 1000 * 7, false)
+      }
+      console.log(`generating access list for tx ${txId} with block`, latestBlockForAccessList.header)
       runTxResult = await EVM.runTx(
         {
-          block: blocks[latestBlock],
+          block: latestBlockForAccessList,
           tx: transaction,
           // skipNonce: !ShardeumFlags.CheckNonce,
           skipNonce: true,
@@ -3262,7 +3952,7 @@ async function generateAccessList(
         customEVM,
         txId
       )
-    } finally{
+    } finally {
       customEVM.cleanUp()
     }
 
@@ -3438,9 +4128,121 @@ async function generateAccessList(
     if (runTxResult.execResult.exceptionError) {
       if (ShardeumFlags.VerboseLogs || logFlags.aalg)
         console.log('Execution Error:', runTxResult.execResult.exceptionError)
+
+      //temp extra logs.
+      if (ShardeumFlags.VerboseLogs || logFlags.aalg) {
+        // For the raw revert reason data (hex):
+        console.log('Raw return value:', runTxResult.execResult.returnValue.toString('hex'))
+
+        try {
+          const revertReason = decodeRevertReasonFromReturnValue(runTxResult.execResult.returnValue)
+          console.log('Decoded revert reason:', revertReason)
+        } catch (decodeError) {
+          console.error('Error decoding revert reason:', decodeError)
+        }
+
+        console.log('Full runTxResult:', runTxResult)
+      }
+
       /* prettier-ignore */ nestedCountersInstance.countEvent('accesslist', `Local Fail with evm error: CA ${transaction.to && ShardeumFlags.VerboseLogs ? transaction.to.toString() : ''}`)
-      return { accessList: [], shardusMemoryPatterns: null, codeHashes: [], failedAccessList: true }
+      // Extract error type from exceptionError
+      const errorType = runTxResult.execResult.exceptionError?.error || 'revert'
+
+      // Additional safety check for malformed error objects
+      if (ShardeumFlags.VerboseLogs || logFlags.aalg) {
+        console.log('Exception error object:', {
+          hasExceptionError: !!runTxResult.execResult.exceptionError,
+          errorValue: runTxResult.execResult.exceptionError?.error,
+          errorType: typeof runTxResult.execResult.exceptionError?.error,
+          hasReturnValue: !!runTxResult.execResult.returnValue,
+          returnValueLength: runTxResult.execResult.returnValue?.length || 0,
+        })
+      }
+
+      // Check for out of gas error specifically
+      const isOutOfGas = errorType.toLowerCase().includes('out of gas') || errorType.toLowerCase().includes('oog')
+
+      // Get decoded revert reason if available
+      const revertReason = runTxResult.execResult.returnValue
+        ? decodeRevertReasonFromReturnValue(runTxResult.execResult.returnValue)
+        : isOutOfGas
+        ? 'out of gas'
+        : null
+
+      // Include both the error type and the revert reason for more detailed error reporting
+      // Improved logic to ensure we always provide meaningful error details
+      let errorDetails = ''
+      if (revertReason) {
+        // We have a decoded revert reason, use it
+        errorDetails = `: ${revertReason}`
+      } else if (errorType !== 'revert') {
+        // We have a specific error type that's not just 'revert', use it
+        errorDetails = `: ${errorType}`
+      } else if (runTxResult.execResult.returnValue && runTxResult.execResult.returnValue.length > 0) {
+        // We have return data but couldn't decode it, show raw hex for debugging
+        const rawHex = bytesToHex(runTxResult.execResult.returnValue)
+        errorDetails = `: revert with data ${rawHex}`
+      } else {
+        // No return data at all - try to provide more context about the revert
+        let contextInfo = 'no data'
+
+        // Check if we have gas information that might indicate the cause
+        if (runTxResult.execResult.executionGasUsed && runTxResult.execResult.gasUsed) {
+          const gasUsed = runTxResult.execResult.executionGasUsed
+          const gasLimit = transaction.gasLimit
+          const gasRatio = Number(gasUsed) / Number(gasLimit)
+
+          if (gasRatio > 0.95) {
+            contextInfo = 'likely out of gas'
+          } else if (gasUsed === BigInt(0)) {
+            contextInfo = 'execution failed immediately'
+          } else {
+            contextInfo = `gas used: ${gasUsed}/${gasLimit}`
+          }
+        }
+
+        // Check if we have any logs that might provide context
+        if (runTxResult.execResult.logs && runTxResult.execResult.logs.length > 0) {
+          contextInfo += `, ${runTxResult.execResult.logs.length} log(s)`
+        }
+
+        // Check if this is a contract creation that failed
+        if (!transaction.to) {
+          contextInfo += ', contract creation failed'
+        }
+
+        errorDetails = `: revert (${contextInfo})`
+      }
+      // Log the full error details for debugging
+      if (ShardeumFlags.VerboseLogs || logFlags.aalg) {
+        console.log('Full EVM execution error details:', {
+          errorType: runTxResult.execResult.exceptionError.error,
+          revertReason,
+          rawReturnValue: runTxResult.execResult.returnValue ? bytesToHex(runTxResult.execResult.returnValue) : null,
+          returnValueLength: runTxResult.execResult.returnValue ? runTxResult.execResult.returnValue.length : 0,
+          finalErrorDetails: errorDetails,
+          verboseFailureReason: `EVM execution error: ${runTxResult.execResult.exceptionError.error}${errorDetails}`,
+          cleanFailureReason: formatCleanErrorMessage(runTxResult.execResult.exceptionError.error, revertReason),
+          // Additional execution context
+          executionGasUsed: runTxResult.execResult.executionGasUsed?.toString(),
+          gasLimit: transaction.gasLimit?.toString(),
+          contractAddress: transaction.to?.toString() || 'contract creation',
+          transactionValue: transaction.value?.toString(),
+          transactionDataLength: transaction.data?.length || 0,
+          logsCount: runTxResult.execResult.logs?.length || 0,
+          createdAddress: runTxResult.createdAddress?.toString() || null,
+        })
+      }
+
+      return {
+        accessList: [],
+        shardusMemoryPatterns: null,
+        codeHashes: [],
+        failedAccessList: true,
+        failureReason: formatCleanErrorMessage(runTxResult.execResult.exceptionError.error, revertReason),
+      }
     }
+
     const isEmptyCodeHash = allCodeHash.size === 0
     if (isEmptyCodeHash) {
       /* prettier-ignore */ if (ShardeumFlags.VerboseLogs || logFlags.aalg) console.log(`aalg: empty codehash ${txId}
@@ -3454,11 +4256,207 @@ async function generateAccessList(
       shardusMemoryPatterns,
       codeHashes: Array.from(allCodeHash.values()),
       failedAccessList: isEmptyCodeHash,
+      failureReason: isEmptyCodeHash ? 'No code hashes found for involved contracts' : undefined,
     }
   } catch (e) {
     console.log(`Error: generateAccessList`, e)
     nestedCountersInstance.countEvent('accesslist', `Local Fail: unknown`)
-    return { accessList: [], shardusMemoryPatterns: null, codeHashes: [] }
+    return {
+      accessList: [],
+      shardusMemoryPatterns: null,
+      codeHashes: [],
+      failedAccessList: true,
+      failureReason: `Unexpected error: ${e.message || e}`,
+    }
+  }
+}
+
+// Helper function to decode revert reason from EVM return data
+function decodeRevertReasonFromReturnValue(returnValue: Uint8Array): string | null {
+  if (!returnValue || returnValue.length === 0) {
+    if (ShardeumFlags.VerboseLogs) {
+      console.log('decodeRevertReasonFromReturnValue: No return value provided')
+    }
+    return null
+  }
+
+  try {
+    const returnDataHex = bytesToHex(returnValue)
+
+    // Check if it's a standard Error(string) revert (selector 0x08c379a0)
+    if (returnDataHex.startsWith('0x08c379a0')) {
+      // Standard revert with message
+      // Format: 0x08c379a0 + 32 bytes offset (usually 0x20) + 32 bytes length + string data
+      try {
+        // Skip the first 4 bytes (selector) and decode the ABI-encoded string
+        const dataWithoutSelector = '0x' + returnDataHex.slice(10)
+
+        // Try to get the position of the string data (usually 0x20 or 32 in decimal)
+        if (dataWithoutSelector.length >= 64) {
+          const offset = parseInt(dataWithoutSelector.slice(0, 64), 16)
+
+          // Now get the length of the string
+          if (dataWithoutSelector.length >= 64 + 64) {
+            const length = parseInt(dataWithoutSelector.slice(64, 64 + 64), 16)
+
+            // Now extract the string data
+            if (dataWithoutSelector.length >= 64 + 64 + length * 2) {
+              const stringHex = dataWithoutSelector.slice(64 + 64, 64 + 64 + length * 2)
+              return Buffer.from(stringHex, 'hex').toString('utf8')
+            }
+          }
+        }
+      } catch (innerError) {
+        console.log('Error decoding standard revert string:', innerError)
+      }
+
+      // Fallback if the above parsing fails
+      if (returnDataHex.length >= 138) {
+        try {
+          const lengthHex = '0x' + returnDataHex.slice(74, 138)
+          const stringLength = parseInt(lengthHex, 16)
+
+          if (stringLength > 0 && returnDataHex.length >= 138 + stringLength * 2) {
+            const stringHex = returnDataHex.slice(138, 138 + stringLength * 2)
+            return Buffer.from(stringHex, 'hex').toString('utf8')
+          }
+        } catch (fallbackError) {
+          console.log('Error in fallback standard revert string decoding:', fallbackError)
+        }
+      }
+
+      // If we couldn't parse it properly, at least indicate it's a standard revert
+      return 'Error message (failed to decode)'
+    }
+
+    // Check for Panic codes (0x4e487b71) - added in Solidity 0.8.0
+    if (returnDataHex.startsWith('0x4e487b71')) {
+      try {
+        // Panic code is in the last 32 bytes
+        if (returnDataHex.length >= 74) {
+          const panicCode = parseInt(returnDataHex.slice(66, 74), 16)
+          let panicReason
+
+          // Map panic codes to human-readable messages
+          switch (panicCode) {
+            case 0x00:
+              panicReason = 'generic compiler inserted panic'
+              break
+            case 0x01:
+              panicReason = 'assert failed'
+              break
+            case 0x11:
+              panicReason = 'arithmetic overflow/underflow'
+              break
+            case 0x12:
+              panicReason = 'division or modulo by zero'
+              break
+            case 0x21:
+              panicReason = 'invalid enum value conversion'
+              break
+            case 0x22:
+              panicReason = 'storage byte array accessed with incorrect index'
+              break
+            case 0x31:
+              panicReason = 'pop() on empty array'
+              break
+            case 0x32:
+              panicReason = 'array access out of bounds'
+              break
+            case 0x41:
+              panicReason = 'memory allocation overflow'
+              break
+            case 0x51:
+              panicReason = 'zero initialization for undefined internal function'
+              break
+            default:
+              panicReason = `unknown panic code (0x${panicCode.toString(16)})`
+          }
+
+          return `Panic: ${panicReason}`
+        }
+      } catch (panicError) {
+        console.log('Error decoding panic:', panicError)
+      }
+
+      return 'Panic (failed to decode code)'
+    }
+
+    // Check for require failures without messages (old style)
+    if (returnDataHex === '0x' || returnDataHex.length <= 2) {
+      return 'require() failed'
+    }
+
+    // Check for custom errors (no standard selector, but data present)
+    if (returnDataHex.length >= 10) {
+      // For custom errors, we can at least return the selector
+      const selector = returnDataHex.slice(0, 10) // First 4 bytes (8 hex chars + '0x')
+
+      // Try to provide more context about common selectors
+      switch (selector) {
+        case '0xf4d678b8':
+          return 'ReentrancyGuard: reentrant call'
+        case '0x8c379a00':
+          return 'Error (malformed)'
+        case '0x01336cea':
+          return 'Ownable: caller is not the owner'
+        case '0x7939f424':
+          return 'Transfer failed'
+        default:
+          return `Custom error with selector: ${selector}`
+      }
+    }
+
+    // If we get here, we have some data but couldn't identify the format
+    return `Unknown revert format: ${returnDataHex}`
+  } catch (e) {
+    console.log('Error decoding revert reason:', e)
+    // If decoding fails, return the raw hex as a fallback
+    return `Raw revert data: ${bytesToHex(returnValue)}`
+  }
+}
+
+/**
+ * Formats EVM execution errors into clean, user-friendly messages
+ * instead of verbose PreCrack failure messages
+ */
+function formatCleanErrorMessage(errorType: string, revertReason: string | null): string {
+  // Handle out of gas errors
+  if (errorType.toLowerCase().includes('out of gas') || errorType.toLowerCase().includes('oog')) {
+    return 'out of gas'
+  }
+
+  // Handle specific error types
+  switch (errorType.toLowerCase()) {
+    case 'revert':
+      return revertReason || 'revert (no data)'
+    case 'invalid opcode':
+      return 'invalid opcode'
+    case 'stack underflow':
+      return 'stack underflow'
+    case 'stack overflow':
+      return 'stack overflow'
+    case 'invalid jump':
+      return 'invalid jump'
+    case 'invalid instruction':
+      return 'invalid instruction'
+    case 'bad jump destination':
+      return 'bad jump destination'
+    case 'static state change':
+      return 'static state change'
+    default:
+      // For panic codes and other specific errors
+      if (errorType.includes('Panic:')) {
+        return errorType // Keep panic messages as they are already clean
+      }
+
+      // If we have a revert reason, use it
+      if (revertReason) {
+        return revertReason
+      }
+
+      // Otherwise return the error type
+      return errorType
   }
 }
 
@@ -3594,6 +4592,7 @@ const shardusSetup = (): void => {
     //also appdata and wrapped accounts should be passed in?
     validateTransaction: validateTransaction(shardus),
     validateTxnFields: validateTxnFields(shardus, debugAppdata),
+    isDestLimitTx,
     isInternalTx,
     async apply(timestampedTx: ShardusTypes.OpaqueTransaction, wrappedStates, originalAppData) {
       //@ts-ignore
@@ -3611,6 +4610,9 @@ const shardusSetup = (): void => {
       }
 
       if (isDebugTx(tx)) {
+        if (!ShardeumFlags.debugTxEnabled) {
+          throw new Error(`invalid transaction, reason: Debug tx are not enabled. tx: ${Utils.safeStringify(tx)}`)
+        }
         const debugTx = tx as DebugTx
         return applyDebugTx(debugTx, wrappedStates, txTimestamp)
       }
@@ -3633,34 +4635,46 @@ const shardusSetup = (): void => {
       // Create an applyResponse which will be used to tell Shardus that the tx has been applied
       /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('DBG', new Date(), 'attempting to apply tx', txId, ethTxId, tx, wrappedStates, appData)
       const applyResponse = shardus.createApplyResponse(txId, txTimestamp)
+      let accountType: AccountType
 
       // Verify Stake and Unstake transactions. If failed, the verify functions return false
       let verifyResult = {
         success: true,
-        reason: ''
+        reason: '',
       }
       try {
         if (appData.internalTx && appData.internalTXType === InternalTXType.Stake) {
+          accountType = AccountType.StakeReceipt
+          appData.internalTx = getStakeTxBlobFromEVMTx(transaction)
+          appData.internalTx.stake = BigInt(appData.internalTx.stake)
           verifyResult = verifyStakeTx(appData.internalTx, senderAddress, wrappedStates)
         }
         if (appData.internalTx && appData.internalTXType === InternalTXType.Unstake) {
-          verifyResult = verifyUnstakeTx(appData.internalTx, senderAddress, wrappedStates, shardus);
+          accountType = AccountType.UnstakeReceipt
+          appData.internalTx = getStakeTxBlobFromEVMTx(transaction)
+          verifyResult = verifyUnstakeTx(appData.internalTx, senderAddress, wrappedStates, shardus)
         }
-        if(verifyResult == null){
+        if (appData.internalTx && appData.internalTXType === InternalTXType.TransferFromSecureAccount) {
+          accountType = AccountType.SecureAccount
+          verifyResult = verifyTransferFromSecureAccount(appData.internalTx, wrappedStates, shardus)
+        }
+        if (verifyResult == null) {
           verifyResult = {
             success: false,
-            reason: 'verify result undefined'
+            reason: 'verify result undefined',
           }
         }
       } catch (error) {
-        if (ShardeumFlags.VerboseLogs) console.log(`Stake/Unstake tx verification failed, reason: ${error}`)
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`Stake/Unstake tx verification failed, reason: ${error}`)
         verifyResult = {
           success: false,
-          reason: error
+          reason: error,
         }
       }
-      
-      //Note this currently only applies to stake and unstake, if you expand to deal with other 
+
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`[apply] verifyResult: ${JSON.stringify(verifyResult)}`)
+
+      //Note this currently only applies to stake and unstake, if you expand to deal with other
       //TX types please take care that the code in this block below is still correct.
       //for example a counter assumes this will be related to stake/unstake
       if (!verifyResult.success) {
@@ -3705,19 +4719,21 @@ const shardusSetup = (): void => {
             readableReceipt,
             amountSpent: '0x0',
             txId,
-            accountType: AccountType.StakeReceipt,
+            accountType: config.server.p2p.fixApplyReceiptType ? accountType : AccountType.StakeReceipt,
             txFrom: appData.internalTx.nominator,
           }
 
-          const receiptShardusAccount =
-            WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedReceiptAccount)
+          const receiptShardusAccount = WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedReceiptAccount)
           shardus.applyResponseAddReceiptData(
             applyResponse,
             receiptShardusAccount,
             crypto.hashObj(receiptShardusAccount)
           )
 
-          nestedCountersInstance.countEvent('shardeum-staking', `failed type:${appData.internalTXType} ${verifyResult.reason}`)
+          nestedCountersInstance.countEvent(
+            'shardeum-staking',
+            `failed type:${appData.internalTXType} ${verifyResult.reason}`
+          )
 
           return applyResponse
         } else {
@@ -3727,8 +4743,8 @@ const shardusSetup = (): void => {
 
       //Now we need to get a transaction state object.  For single sharded networks this will be a new object.
       //When we have multiple shards we could have some blob data that wrapped up read accounts.  We will read these accounts
-      //Into the the transaction state init at some point (possibly not here).  This will allow the EVM to run and not have
-      //A storage miss for accounts that were read on previous shard attempts to exectute this TX
+      //Into the transaction state init at some point (possibly not here).  This will allow the EVM to run and not have
+      //A storage miss for accounts that were read on previous shard attempts to execute this TX
       // let transactionState = transactionStateMap.get(txId)
       // if (transactionState == null) {
       //   transactionState = new TransactionState()
@@ -3752,8 +4768,8 @@ const shardusSetup = (): void => {
       // }
 
       let shardeumState = getApplyTXState(txId)
-      if(shardeumState.usedByApply === true){
-        if(ShardeumFlags.cleanStaleShardeumStateMap){
+      if (shardeumState.usedByApply === true) {
+        if (ShardeumFlags.cleanStaleShardeumStateMap) {
           //if this TX state was used before it is critical to start clean
           //this is because our map is based on TXID
           //and the same TXID can pass through the system twice in certain cases
@@ -3770,24 +4786,18 @@ const shardusSetup = (): void => {
       shardeumState._transactionState.appData = appData
 
       if (appData.internalTx && appData.internalTXType === InternalTXType.Stake) {
-    
         if (ShardeumFlags.VerboseLogs) console.log('applying stake tx', wrappedStates, appData)
 
         // get stake tx from appData.internalTx
         const stakeCoinsTx: StakeCoinsTX = appData.internalTx
         const operatorShardusAddress = toShardusAddress(stakeCoinsTx.nominator, AccountType.Account)
         // eslint-disable-next-line security/detect-object-injection
-        const operatorEVMAccount: WrappedEVMAccount = wrappedStates[operatorShardusAddress]
-          .data as WrappedEVMAccount
+        const operatorEVMAccount: WrappedEVMAccount = wrappedStates[operatorShardusAddress].data as WrappedEVMAccount
 
         // validate tx timestamp, compare timestamp against account's timestamp
         if (stakeCoinsTx.timestamp < operatorEVMAccount.timestamp) {
           throw new Error('Stake transaction timestamp is too old')
         }
-
-        if (operatorEVMAccount.operatorAccountInfo?.nominee?.length > 0 ) {
-          throw new Error(`This node is already staked by another account!`)
-        }  
 
         // // Validate tx timestamp against certExp (I thin)
         // if (operatorEVMAccount.operatorAccountInfo && operatorEVMAccount.operatorAccountInfo.certExp > 0) {
@@ -3806,6 +4816,7 @@ const shardusSetup = (): void => {
             stake: BigInt(0),
             nominee: '',
             certExp: null,
+            lastStakeTimestamp: txTimestamp, // last timestamp this account made a staking transaction
             operatorStats: {
               totalNodeReward: BigInt(0),
               totalNodePenalty: BigInt(0),
@@ -3818,23 +4829,30 @@ const shardusSetup = (): void => {
             },
           }
         } else {
-          operatorEVMAccount.operatorAccountInfo = fixBigIntLiteralsToBigInt(
-            operatorEVMAccount.operatorAccountInfo
-          )
+          operatorEVMAccount.operatorAccountInfo = fixBigIntLiteralsToBigInt(operatorEVMAccount.operatorAccountInfo)
         }
-        const txFeeUsd = BigInt(ShardeumFlags.constantTxFeeUsd)
-        const txFee = scaleByStabilityFactor(txFeeUsd, AccountsStorage.cachedNetworkAccount)
+
+        const gasPrice = calculateGasPrice(
+          ShardeumFlags.baselineTxFee,
+          ShardeumFlags.baselineTxGasUsage,
+          AccountsStorage.cachedNetworkAccount
+        )
+        const baseFee = transaction.getBaseFee()
+        const txFee = gasPrice * baseFee
         const totalAmountToDeduct = stakeCoinsTx.stake + txFee
         if (operatorEVMAccount.account.balance < totalAmountToDeduct) {
           throw new Error('Operator account does not have enough balance to stake')
         }
         operatorEVMAccount.operatorAccountInfo.stake += stakeCoinsTx.stake
         operatorEVMAccount.operatorAccountInfo.nominee = stakeCoinsTx.nominee
-        if (operatorEVMAccount.operatorAccountInfo.certExp == null)
-          operatorEVMAccount.operatorAccountInfo.certExp = 0
+        operatorEVMAccount.operatorAccountInfo.lastStakeTimestamp = txTimestamp
+        if (operatorEVMAccount.operatorAccountInfo.certExp == null) operatorEVMAccount.operatorAccountInfo.certExp = 0
         fixDeserializedWrappedEVMAccount(operatorEVMAccount)
 
-        operatorEVMAccount.account.balance = operatorEVMAccount.account.balance - totalAmountToDeduct
+        operatorEVMAccount.account.balance = SafeBalance.subtractBigintBalance(
+          operatorEVMAccount.account.balance,
+          totalAmountToDeduct
+        )
         operatorEVMAccount.account.nonce = operatorEVMAccount.account.nonce + BigInt(1)
 
         const operatorEVMAddress: Address = Address.fromString(stakeCoinsTx.nominator)
@@ -3849,6 +4867,8 @@ const shardusSetup = (): void => {
         if (typeof nodeAccount2.stakeLock === 'string') {
           nodeAccount2.stakeLock = BigInt('0x' + nodeAccount2.stakeLock)
         }
+
+        nodeAccount2.stakeTimestamp = txTimestamp
         nodeAccount2.nominator = stakeCoinsTx.nominator
         nodeAccount2.stakeLock += stakeCoinsTx.stake
         nodeAccount2.timestamp = txTimestamp
@@ -3908,20 +4928,10 @@ const shardusSetup = (): void => {
           blockNumber: bigIntToHex(blocks[blockNumberForTx].header.number),
           nonce: bigIntToHex(transaction.nonce),
           blockHash: readableBlocks[blockNumberForTx].hash, // eslint-disable-line security/detect-object-injection
-          cumulativeGasUsed: bigIntToHex(
-            scaleByStabilityFactor(
-              BigInt(ShardeumFlags.constantTxFeeUsd),
-              AccountsStorage.cachedNetworkAccount
-            )
-          ),
-          gasUsed: bigIntToHex(
-            scaleByStabilityFactor(
-              BigInt(ShardeumFlags.constantTxFeeUsd),
-              AccountsStorage.cachedNetworkAccount
-            )
-          ),
+          cumulativeGasUsed: bigIntToHex(baseFee),
+          gasUsed: bigIntToHex(baseFee),
           gasRefund: '0x0',
-          gasPrice: bigIntToHex(transaction.gasPrice),
+          gasPrice: bigIntToHex(gasPrice),
           gasLimit: bigIntToHex(transaction.gasLimit),
           maxFeePerGas: undefined,
           maxPriorityFeePerGas: undefined,
@@ -3960,8 +4970,7 @@ const shardusSetup = (): void => {
         if (ShardeumFlags.EVMReceiptsAsAccounts) {
           if (ShardeumFlags.VerboseLogs) console.log(`Applied stake tx ${txId}`)
           if (ShardeumFlags.VerboseLogs) console.log(`Applied stake tx eth ${ethTxId}`)
-          const wrappedChangedAccount =
-            WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedReceiptAccount)
+          const wrappedChangedAccount = WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedReceiptAccount)
           if (shardus.applyResponseAddChangedAccount != null) {
             shardus.applyResponseAddChangedAccount(
               applyResponse,
@@ -3972,8 +4981,7 @@ const shardusSetup = (): void => {
             )
           }
         } else {
-          const receiptShardusAccount =
-            WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedReceiptAccount)
+          const receiptShardusAccount = WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedReceiptAccount)
           shardus.applyResponseAddReceiptData(
             applyResponse,
             receiptShardusAccount,
@@ -3996,8 +5004,7 @@ const shardusSetup = (): void => {
         const operatorShardusAddress = toShardusAddress(unstakeCoinsTX.nominator, AccountType.Account)
         const nomineeNodeAccount2Address = unstakeCoinsTX.nominee
         // eslint-disable-next-line security/detect-object-injection
-        const operatorEVMAccount: WrappedEVMAccount = wrappedStates[operatorShardusAddress]
-          .data as WrappedEVMAccount
+        const operatorEVMAccount: WrappedEVMAccount = wrappedStates[operatorShardusAddress].data as WrappedEVMAccount
         operatorEVMAccount.timestamp = txTimestamp
 
         if (operatorEVMAccount.operatorAccountInfo == null) {
@@ -4009,16 +5016,11 @@ const shardusSetup = (): void => {
             `Unable to apply Unstake tx because operator account info does not exist for ${unstakeCoinsTX.nominator}`
           )
         } else {
-          operatorEVMAccount.operatorAccountInfo = fixBigIntLiteralsToBigInt(
-            operatorEVMAccount.operatorAccountInfo
-          )
+          operatorEVMAccount.operatorAccountInfo = fixBigIntLiteralsToBigInt(operatorEVMAccount.operatorAccountInfo)
         }
         fixDeserializedWrappedEVMAccount(operatorEVMAccount)
 
-        if (
-          operatorEVMAccount.operatorAccountInfo.certExp > txTimestamp &&
-          ShardeumFlags.unstakeCertCheckFix
-        ) {
+        if (operatorEVMAccount.operatorAccountInfo.certExp > txTimestamp && ShardeumFlags.unstakeCertCheckFix) {
           throw new Error(
             `Unable to apply Unstake tx because stake cert has not yet expired. Expiry timestamp ${operatorEVMAccount.operatorAccountInfo.certExp}`
           )
@@ -4031,8 +5033,14 @@ const shardusSetup = (): void => {
         const stake = BigInt(operatorEVMAccount.operatorAccountInfo.stake)
         let reward = BigInt(nodeAccount2.reward)
         const penalty = BigInt(nodeAccount2.penalty)
-        const txFeeUsd = BigInt(ShardeumFlags.constantTxFeeUsd)
-        const txFee = scaleByStabilityFactor(txFeeUsd, AccountsStorage.cachedNetworkAccount)
+
+        const gasPrice = calculateGasPrice(
+          ShardeumFlags.baselineTxFee,
+          ShardeumFlags.baselineTxGasUsage,
+          AccountsStorage.cachedNetworkAccount
+        )
+        const baseFee = transaction.getBaseFee()
+        const txFee = gasPrice * baseFee
         /* prettier-ignore */ if (logFlags.dapp_verbose) console.log('calculating new balance after unstake', currentBalance, stake, reward, penalty, txFee)
         if (nodeAccount2.rewardEndTime === 0 && nodeAccount2.rewardStartTime > 0) {
           // This block will only be reached if the node is inactive and the force unstake flag has been set
@@ -4040,13 +5048,14 @@ const shardusSetup = (): void => {
 
           /* prettier-ignore */ if (logFlags.dapp_verbose) console.log('discarding staking rewards due to zero rewardEndTime')
         }
-        const newBalance = currentBalance + stake + reward - penalty - txFee
+        const newBalance = SafeBalance.addBigintBalance(currentBalance, stake + reward - txFee)
         operatorEVMAccount.account.balance = newBalance
         operatorEVMAccount.account.nonce = operatorEVMAccount.account.nonce + BigInt(1)
 
         operatorEVMAccount.operatorAccountInfo.stake = BigInt(0)
         operatorEVMAccount.operatorAccountInfo.nominee = null
         operatorEVMAccount.operatorAccountInfo.certExp = null
+        operatorEVMAccount.operatorAccountInfo.lastStakeTimestamp = txTimestamp
 
         // update the operator historical stats
         operatorEVMAccount.operatorAccountInfo.operatorStats.totalUnstakeReward =
@@ -4071,7 +5080,7 @@ const shardusSetup = (): void => {
             stake,
             reward,
             penalty,
-            totalUnstakeAmount: stake + reward - penalty,
+            totalUnstakeAmount: stake + reward,
           }
         } else {
           stakeInfo = {
@@ -4148,20 +5157,10 @@ const shardusSetup = (): void => {
           nonce: bigIntToHex(transaction.nonce),
           // eslint-disable-next-line security/detect-object-injection
           blockHash: readableBlocks[blockNumberForTx].hash,
-          cumulativeGasUsed: bigIntToHex(
-            scaleByStabilityFactor(
-              BigInt(ShardeumFlags.constantTxFeeUsd),
-              AccountsStorage.cachedNetworkAccount
-            )
-          ),
-          gasUsed: bigIntToHex(
-            scaleByStabilityFactor(
-              BigInt(ShardeumFlags.constantTxFeeUsd),
-              AccountsStorage.cachedNetworkAccount
-            )
-          ),
+          cumulativeGasUsed: bigIntToHex(baseFee),
+          gasUsed: bigIntToHex(baseFee),
           gasRefund: '0x0',
-          gasPrice: bigIntToHex(transaction.gasPrice),
+          gasPrice: bigIntToHex(gasPrice),
           gasLimit: bigIntToHex(transaction.gasLimit),
           maxFeePerGas: undefined,
           maxPriorityFeePerGas: undefined,
@@ -4196,8 +5195,7 @@ const shardusSetup = (): void => {
         if (ShardeumFlags.EVMReceiptsAsAccounts) {
           if (ShardeumFlags.VerboseLogs) console.log(`Applied stake tx ${txId}`)
           if (ShardeumFlags.VerboseLogs) console.log(`Applied stake tx eth ${ethTxId}`)
-          const wrappedChangedAccount =
-            WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedReceiptAccount)
+          const wrappedChangedAccount = WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedReceiptAccount)
           if (shardus.applyResponseAddChangedAccount != null) {
             shardus.applyResponseAddChangedAccount(
               applyResponse,
@@ -4208,8 +5206,7 @@ const shardusSetup = (): void => {
             )
           }
         } else {
-          const receiptShardusAccount =
-            WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedReceiptAccount)
+          const receiptShardusAccount = WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedReceiptAccount)
           shardus.applyResponseAddReceiptData(
             applyResponse,
             receiptShardusAccount,
@@ -4248,8 +5245,7 @@ const shardusSetup = (): void => {
             shardus.stateManager.currentCycleShardData.shardGlobals,
             shardusAddress
           )
-          const accountIsRemote =
-            __ShardFunctions.partitionInWrappingRange(homePartition, minP, maxP) === false
+          const accountIsRemote = __ShardFunctions.partitionInWrappingRange(homePartition, minP, maxP) === false
 
           /* prettier-ignore */ console.log('DBG', 'tx insert data', txId, `accountIsRemote: ${accountIsRemote} acc:${address} key:${wrappedEVMAccount.key} type:${wrappedEVMAccount.accountType}`)
         }
@@ -4287,9 +5283,7 @@ const shardusSetup = (): void => {
       let runTxResult: RunTxResult
       let wrappedReceiptAccount: WrappedEVMAccount
       /* prettier-ignore */ shardus.setDebugSetLastAppAwait(`apply():getLocalOrRemoteAccount(${networkAccount})`)
-      const wrappedNetworkAccount: ShardusTypes.WrappedData = await shardus.getLocalOrRemoteAccount(
-        networkAccount
-      )
+      const wrappedNetworkAccount: ShardusTypes.WrappedData = await shardus.getLocalOrRemoteAccount(networkAccount)
       /* prettier-ignore */ shardus.setDebugSetLastAppAwait(`apply():getLocalOrRemoteAccount(${networkAccount})`, DebugComplete.Completed)
       try {
         const customEVM = new EthereumVirtualMachine({
@@ -4301,7 +5295,7 @@ const shardusSetup = (): void => {
         EVM.stateManager = shardeumState
         shardus.setDebugSetLastAppAwait(`apply():runTx`)
 
-        try{
+        try {
           runTxResult = await EVM.runTx(
             {
               block: blockForTx,
@@ -4312,7 +5306,7 @@ const shardusSetup = (): void => {
             customEVM,
             txId
           )
-        } finally{
+        } finally {
           customEVM.cleanUp()
         }
 
@@ -4481,21 +5475,16 @@ const shardusSetup = (): void => {
         //add our codehash to the map entry for the CA address
         accountToCodeHash.set(contractByteWrite.contractAddress.toString(), contractByteWrite.codeHash)
 
-        if (ShardeumFlags.globalCodeBytes === true) {
-          //set this globally instead!
-          setGlobalCodeByteUpdate(txTimestamp, wrappedEVMAccount, applyResponse)
-        } else {
-          const wrappedChangedAccount = WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedEVMAccount)
-          //attach to applyResponse
-          if (shardus.applyResponseAddChangedAccount != null) {
-            shardus.applyResponseAddChangedAccount(
-              applyResponse,
-              wrappedChangedAccount.accountId,
-              wrappedChangedAccount as ShardusTypes.WrappedResponse,
-              txId,
-              wrappedChangedAccount.timestamp
-            )
-          }
+        const wrappedChangedAccount = WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedEVMAccount)
+        //attach to applyResponse
+        if (shardus.applyResponseAddChangedAccount != null) {
+          shardus.applyResponseAddChangedAccount(
+            applyResponse,
+            wrappedChangedAccount.accountId,
+            wrappedChangedAccount as ShardusTypes.WrappedResponse,
+            txId,
+            wrappedChangedAccount.timestamp
+          )
         }
       }
       /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('DBG: accountsToCodeHash', accountToCodeHash)
@@ -4610,7 +5599,69 @@ const shardusSetup = (): void => {
           s: bigIntToHex(transaction.s),
         }
         if (runTxResult.execResult.exceptionError) {
-          readableReceipt.reason = runTxResult.execResult.exceptionError.error
+          // Extract error type from exceptionError
+          let revertReason = runTxResult.execResult.exceptionError.error as string
+
+          // Additional safety check for malformed error objects
+          if (ShardeumFlags.VerboseLogs) {
+            console.log('Receipt generation - Exception error object:', {
+              hasExceptionError: !!runTxResult.execResult.exceptionError,
+              errorValue: runTxResult.execResult.exceptionError?.error,
+              errorType: typeof runTxResult.execResult.exceptionError?.error,
+              hasReturnValue: !!runTxResult.execResult.returnValue,
+              returnValueLength: runTxResult.execResult.returnValue?.length || 0,
+            })
+          }
+          const isOutOfGas =
+            revertReason.toLowerCase().includes('out of gas') || revertReason.toLowerCase().includes('oog')
+
+          // Get decoded revert reason if available
+          const decodedReason = runTxResult.execResult.returnValue
+            ? decodeRevertReasonFromReturnValue(runTxResult.execResult.returnValue)
+            : isOutOfGas
+            ? 'out of gas'
+            : null
+
+          // Improved revert reason handling to provide more details
+          if (decodedReason) {
+            revertReason = decodedReason
+          } else if (runTxResult.execResult.returnValue && runTxResult.execResult.returnValue.length > 0) {
+            // We have return data but couldn't decode it, show raw hex for debugging
+            const rawHex = bytesToHex(runTxResult.execResult.returnValue)
+            revertReason = `revert with data ${rawHex}`
+          } else if (revertReason === 'revert') {
+            // No return data at all - try to provide more context about the revert
+            let contextInfo = 'no data'
+
+            // Check if we have gas information that might indicate the cause
+            if (runTxResult.execResult.executionGasUsed) {
+              const gasUsed = runTxResult.execResult.executionGasUsed
+              const gasLimit = transaction.gasLimit
+              const gasRatio = Number(gasUsed) / Number(gasLimit)
+
+              if (gasRatio > 0.95) {
+                contextInfo = 'likely out of gas'
+              } else if (gasUsed === BigInt(0)) {
+                contextInfo = 'execution failed immediately'
+              } else {
+                contextInfo = `gas used: ${gasUsed}/${gasLimit}`
+              }
+            }
+
+            // Check if we have any logs that might provide context
+            if (runTxResult.execResult.logs && runTxResult.execResult.logs.length > 0) {
+              contextInfo += `, ${runTxResult.execResult.logs.length} log(s)`
+            }
+
+            // Check if this is a contract creation that failed
+            if (!transaction.to) {
+              contextInfo += ', contract creation failed'
+            }
+
+            revertReason = `revert (${contextInfo})`
+          }
+
+          readableReceipt.reason = revertReason
         }
         wrappedReceiptAccount = {
           timestamp: txTimestamp,
@@ -4640,11 +5691,7 @@ const shardusSetup = (): void => {
       } else {
         const receiptShardusAccount = WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedReceiptAccount)
         //put this in the apply response
-        shardus.applyResponseAddReceiptData(
-          applyResponse,
-          receiptShardusAccount,
-          crypto.hashObj(receiptShardusAccount)
-        )
+        shardus.applyResponseAddReceiptData(applyResponse, receiptShardusAccount, crypto.hashObj(receiptShardusAccount))
       }
       if (ShardeumFlags.VerboseLogs) console.log('Applied txId', txId, txTimestamp)
 
@@ -4665,7 +5712,7 @@ const shardusSetup = (): void => {
     getTimestampFromTransaction(tx, appData) {
       if (ShardeumFlags.VerboseLogs) console.log('Running getTimestampFromTransaction', tx, appData)
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      if (ShardeumFlags.autoGenerateAccessList && appData && (appData as any).requestNewTimestamp) {
+      if (appData && (appData as any).requestNewTimestamp) {
         if (ShardeumFlags.VerboseLogs) console.log('Requesting new timestamp', appData)
         return -1
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -4675,13 +5722,16 @@ const shardusSetup = (): void => {
       return generateTxId(tx)
     },
     async txPreCrackData(tx, appData): Promise<{ status: boolean; reason: string }> {
-      if (ShardeumFlags.VerboseLogs) console.log('Running txPreCrackData', tx, appData)
       if (ShardeumFlags.UseTXPreCrack === false) {
         return { status: true, reason: 'UseTXPreCrack is false' }
       }
 
       if (ShardeumFlags.internalTxTimestampFix === false) appData.requestNewTimestamp = true // force all txs to generate a new timestamp
       // Check if we are active
+
+      if (isDebugTx(tx) && !ShardeumFlags.debugTxEnabled) {
+        return { status: false, reason: `Debug TX have been disabled.` }
+      }
 
       if (isInternalTx(tx) === false && isDebugTx(tx) === false) {
         const shardusTxId = generateTxId(tx)
@@ -4695,13 +5745,37 @@ const shardusSetup = (): void => {
 
         const isStakeRelatedTx: boolean = isStakingEVMTx(transaction)
 
-        const isEIP2930 =
-          transaction instanceof AccessListEIP2930Transaction && transaction.AccessListJSON != null
         let isSimpleTransfer = false
-
         let remoteShardusAccount
         let remoteTargetAccount
         appData.requestNewTimestamp = true // force all evm txs to generate a new timestamp
+
+        const isEIP2930 =
+          AccountsStorage.cachedNetworkAccount?.current?.smartContractSupport &&
+          transaction instanceof AccessListEIP2930Transaction &&
+          transaction.AccessListJSON != null
+        if (isEIP2930) {
+          // smartcontracts-MAINNET feature blocker: we must not utilize EIP2930 access lists directly, they need to run via AALG-wu
+          const eip2930Tx = transaction as AccessListEIP2930Transaction
+
+          const tooManyAddresses = eip2930Tx.AccessListJSON?.length > ShardeumFlags.accessListSizeLimit
+          if (tooManyAddresses) {
+            return {
+              status: false,
+              reason: `EIP2930 tx blocked for having > ${ShardeumFlags.accessListSizeLimit} addresses in accessList`,
+            }
+          }
+
+          const tooManyStorageKeys = eip2930Tx.AccessListJSON?.some(
+            (accessListItem) => accessListItem.storageKeys?.length > ShardeumFlags.accessListSizeLimit
+          )
+          if (tooManyStorageKeys) {
+            return {
+              status: false,
+              reason: `EIP2930 tx blocked for having > ${ShardeumFlags.accessListSizeLimit} storage keys for at least one address`,
+            }
+          }
+        }
 
         //if the TX is a contract deploy, predict the new contract address correctly (needs sender's nonce)
         //remote fetch of sender EOA also allows fast balance and nonce checking (assuming we get some queue hints as well from shardus core)
@@ -4748,10 +5822,7 @@ const shardusSetup = (): void => {
                 remoteShardusAccount = account.data
               }
             } catch (e) {
-              console.error(
-                `txPreCrackData: error fetching remote account for ${txSenderEvmAddr}, retry: ${retry}`,
-                e
-              )
+              console.error(`txPreCrackData: error fetching remote account for ${txSenderEvmAddr}, retry: ${retry}`, e)
             }
           }
           if (remoteShardusAccount == null) {
@@ -4837,23 +5908,37 @@ const shardusSetup = (): void => {
           if (ShardeumFlags.txBalancePreCheck) {
             appData.balance = balance
           }
-
           //force all EVM transactions including simple ones to generate a timestamp
         }
+
         let shouldGenerateAccesslist = true
-        if (ShardeumFlags.autoGenerateAccessList === false) shouldGenerateAccesslist = false
-        else if (isStakeRelatedTx) shouldGenerateAccesslist = false
-        else if (isSimpleTransfer) shouldGenerateAccesslist = false
+        if (
+          AccountsStorage.cachedNetworkAccount?.current?.smartContractSupport &&
+          ShardeumFlags.autoGenerateAccessList === false
+        ) {
+          // generally autoGenerateAccessList will be true, but it is available for certain types of debugging
+          shouldGenerateAccesslist = false
+        } else if (isStakeRelatedTx || isSimpleTransfer) {
+          // these types of TXs do not need access list generation
+          shouldGenerateAccesslist = false
+        }
         //else if (remoteShardusAccount == null && appData.newCAAddr == null) shouldGenerateAccesslist = false //resolve which is correct from merge!
         else if (remoteTargetAccount == null && appData.newCAAddr == null) shouldGenerateAccesslist = false
 
-        // dappFeature1enabled is our coin-transfer-only mode. Crack if it calls EVM
+        // Check if smart contracts are supported. If not, only allow coin transfers
         const isCoinTransfer = isSimpleTransfer || (remoteTargetAccount == null && appData.newCAAddr == null)
-        if (shardusConfig.features.dappFeature1enabled && !isStakeRelatedTx && !isCoinTransfer) {
+        if (isCoinTransfer) {
+          appData.isCoinTransfer = true
+        }
+        if (
+          !AccountsStorage.cachedNetworkAccount.current.smartContractSupport &&
+          !isStakeRelatedTx &&
+          !isCoinTransfer
+        ) {
           nestedCountersInstance.countEvent('shardeum', 'precrack - coin-transfer-only')
           return {
             status: false,
-            reason: `coin-transfer-only mode enabled. Only simple transfers are allowed.`,
+            reason: `Smart contracts are not supported. Only simple transfers are allowed.`,
           }
         }
 
@@ -4866,8 +5951,7 @@ const shardusSetup = (): void => {
             if (ShardeumFlags.chargeConstantTxFee) {
               const minBalanceUsd = BigInt(ShardeumFlags.constantTxFeeUsd)
               minBalance =
-                scaleByStabilityFactor(minBalanceUsd, AccountsStorage.cachedNetworkAccount) +
-                transaction.value
+                scaleByStabilityFactor(minBalanceUsd, AccountsStorage.cachedNetworkAccount) + transaction.value
             } else minBalance = transaction.getUpfrontCost() // tx.gasLimit * tx.gasPrice + tx.value
             const accountBalance = appData.balance
             if (accountBalance < minBalance) {
@@ -4896,8 +5980,7 @@ const shardusSetup = (): void => {
               } else {
                 success = false
                 /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`precrack nonce fail: txNonce:${txNonce} is not within +/- ${ShardeumFlags.nonceCheckRange} of perfect nonce ${perfectCount}.    current nonce:${appData.nonce}  queueCount:${appData.queueCount} txHash: ${transaction.hash().toString()} `)
-                if (appData.nonce === 0)
-                  nestedCountersInstance.countEvent('shardeum', 'precrack - nonce fail')
+                if (appData.nonce === 0) nestedCountersInstance.countEvent('shardeum', 'precrack - nonce fail')
                 return {
                   status: false,
                   reason: `TX Nonce ${txNonce} is not within +/- ${ShardeumFlags.nonceCheckRange} of perfect nonce ${perfectCount}`,
@@ -4936,6 +6019,7 @@ const shardusSetup = (): void => {
               failedAccessList,
               accessList: generatedAccessList,
               codeHashes,
+              failureReason,
             } = await generateAccessList(tx, appData?.warmupList, 'txPrecrackData')
             profilerInstance.scopedProfileSectionEnd('accesslist-generate')
 
@@ -4952,14 +6036,25 @@ const shardusSetup = (): void => {
             appData.shardusMemoryPatterns = shardusMemoryPatterns
             appData.codeHashes = codeHashes
             if (failedAccessList) {
-              return { status: false, reason: `Failed to generate access list ${Date.now() - aalgStart}` }
+              const elapsedTime = Date.now() - aalgStart
+              const targetAddress = transaction.to ? transaction.to.toString() : 'contract deployment'
+              const failureDetails = failureReason ? `: ${failureReason}` : ''
+              return {
+                status: false,
+                reason: `Failed to generate access list for ${targetAddress} (elapsed: ${elapsedTime}ms)${failureDetails}`,
+              }
             }
 
             if (appData.accessList && appData.accessList.length > 0) {
               /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum', 'precrack' + ' -' + ' generateAccessList success: true')
             } else {
               /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum', 'precrack' + ' -' + ' generateAccessList success: false')
-              return { status: false, reason: `Failed to generate access list2 ${Date.now() - aalgStart}` }
+              const elapsedTime = Date.now() - aalgStart
+              const targetAddress = transaction.to ? transaction.to.toString() : 'contract deployment'
+              return {
+                status: false,
+                reason: `Failed to generate access list for ${targetAddress} (elapsed: ${elapsedTime}ms): Empty access list returned`,
+              }
             }
           }
         }
@@ -4986,7 +6081,37 @@ const shardusSetup = (): void => {
     },
 
     //@ts-ignore
-    crack(timestampedTx, appData) {
+    crack(timestampedTx, passedAppData) {
+      let appData: any = filterObjectByWhitelistedProps(passedAppData, [
+        {
+          name: 'internalTx',
+          type: 'object',
+        },
+        {
+          name: 'internalTXType',
+          type: 'number',
+        },
+        {
+          name: 'networkAccount',
+          type: 'object',
+        },
+        {
+          name: 'nomineeAccount',
+          type: 'object',
+        },
+        {
+          name: 'nominatorAccount',
+          type: 'object',
+        },
+      ])
+
+      // DO NOT enable in production. Improve filterObjectByWhitelistedProps instead
+      if (AccountsStorage.cachedNetworkAccount?.current?.smartContractSupport) {
+        // smartcontracts-MAINNET feature blocker: proper AJV validation/filtering of appData
+        // this must be per type of transaction
+        appData = passedAppData
+      }
+
       if (ShardeumFlags.VerboseLogs) console.log('Running getKeyFromTransaction', timestampedTx)
       //@ts-ignore
       const { tx } = timestampedTx
@@ -5004,9 +6129,7 @@ const shardusSetup = (): void => {
           allKeys: [],
           timestamp: timestamp,
         }
-        if (internalTx.internalTXType === InternalTXType.SetGlobalCodeBytes) {
-          keys.sourceKeys = [internalTx.from]
-        } else if (internalTx.internalTXType === InternalTXType.InitNetwork) {
+        if (internalTx.internalTXType === InternalTXType.InitNetwork) {
           keys.targetKeys = [networkAccount]
         } else if (internalTx.internalTXType === InternalTXType.ChangeConfig) {
           keys.sourceKeys = [tx.from]
@@ -5018,11 +6141,12 @@ const shardusSetup = (): void => {
           keys.targetKeys = [networkAccount]
         } else if (internalTx.internalTXType === InternalTXType.ApplyNetworkParam) {
           keys.targetKeys = [networkAccount]
-        } else if (internalTx.internalTXType === InternalTXType.SetCertTime) {
+        } else if (isSetCertTimeTx(internalTx)) {
           keys.sourceKeys = [tx.nominee]
           keys.targetKeys = [toShardusAddress(tx.nominator, AccountType.Account), networkAccount]
         } else if (internalTx.internalTXType === InternalTXType.InitRewardTimes) {
           keys.sourceKeys = [tx.nominee]
+          keys.targetKeys = [networkAccount]
 
           // //force all TXs for the same reward to have the same hash
           // let tempTimestamp = tx.timestamp
@@ -5069,6 +6193,10 @@ const shardusSetup = (): void => {
         } else if (internalTx.internalTXType === InternalTXType.Penalty) {
           keys.sourceKeys = [tx.reportedNodePublickKey]
           keys.targetKeys = [toShardusAddress(tx.operatorEVMAddress, AccountType.Account), networkAccount]
+        } else if (internalTx.internalTXType === InternalTXType.TransferFromSecureAccount) {
+          const { sourceKeys, targetKeys } = crackTransferFromSecureAccount(tx)
+          keys.sourceKeys = sourceKeys
+          keys.targetKeys = targetKeys
         }
         keys.allKeys = keys.allKeys.concat(keys.sourceKeys, keys.targetKeys, keys.storageKeys)
         // temporary hack for creating a receipt of node reward tx
@@ -5089,6 +6217,9 @@ const shardusSetup = (): void => {
         }
       }
       if (isDebugTx(tx)) {
+        if (!ShardeumFlags.debugTxEnabled) {
+          throw new Error(`Unable to crack debug transaction. Debug tx are disabled ${Utils.safeStringify(tx)}`)
+        }
         const debugTx = tx as DebugTx
         const txId = generateTxId(tx)
         const keys = {
@@ -5157,9 +6288,10 @@ const shardusSetup = (): void => {
         // add nominee (NodeAcc) to targetKeys
         if (
           appData.internalTx &&
-          (appData.internalTXType === InternalTXType.Stake ||
-            appData.internalTXType === InternalTXType.Unstake)
+          (appData.internalTXType === InternalTXType.Stake || appData.internalTXType === InternalTXType.Unstake)
         ) {
+          appData.internalTx = getStakeTxBlobFromEVMTx(transaction)
+          if (appData.internalTx.stake) appData.internalTx.stake = BigInt(appData.internalTx.stake)
           const transformedTargetKey = appData.internalTx.nominee // no need to convert to shardus address
           result.targetKeys.push(transformedTargetKey)
           result.sourceKeys.push(networkAccount)
@@ -5197,7 +6329,17 @@ const shardusSetup = (): void => {
           }
         }
 
-        if (transaction instanceof AccessListEIP2930Transaction && transaction.AccessListJSON != null) {
+        /***
+         DO NOT REMOVE - BEGIN
+         ***/
+        // Note: The below code is being removed because usage of appData properties should only be used for staking
+        //       data at this time. Also, for security reasons, only appData properties internalTx, internalTxType,
+        //       networkAccount, monimeeAccount, and nominatorAccount should be used in this function.
+        if (
+          AccountsStorage.cachedNetworkAccount?.current?.smartContractSupport &&
+          transaction instanceof AccessListEIP2930Transaction &&
+          transaction.AccessListJSON != null
+        ) {
           for (const accessList of transaction.AccessListJSON) {
             const address = accessList.address
             if (address) {
@@ -5228,7 +6370,11 @@ const shardusSetup = (): void => {
             result.storageKeys = result.storageKeys.concat(storageKeys)
           }
         } else {
-          if (ShardeumFlags.autoGenerateAccessList && appData.accessList) {
+          if (
+            AccountsStorage.cachedNetworkAccount?.current?.smartContractSupport &&
+            ShardeumFlags.autoGenerateAccessList &&
+            appData.accessList
+          ) {
             shardusMemoryPatterns = appData.shardusMemoryPatterns
             // we have pre-generated accessList
             for (const accessListItem of appData.accessList) {
@@ -5258,6 +6404,9 @@ const shardusSetup = (): void => {
             }
           }
         }
+        /***
+         DO NOT REMOVE - END
+         ***/
 
         //set keys for code hashes if we have them on app data
         if (appData.codeHashes != null && appData.codeHashes.length > 0) {
@@ -5297,7 +6446,7 @@ const shardusSetup = (): void => {
         // There wont be a target key in when we deploy a contract
 
         // update: looks like POQ-LS work switched source key to be first, and thus the execution group
-        // center. 
+        // center.
         // TODO ARCH-6.  as mentioned in other post we should move to an explicit key for picking the execution group
         result.allKeys = result.allKeys.concat(
           result.sourceKeys,
@@ -5350,6 +6499,7 @@ const shardusSetup = (): void => {
           wrappedEVMAccount.accountType !== AccountType.NetworkAccount &&
           wrappedEVMAccount.accountType !== AccountType.NodeAccount &&
           wrappedEVMAccount.accountType !== AccountType.NodeAccount2 &&
+          wrappedEVMAccount.accountType !== AccountType.SecureAccount &&
           wrappedEVMAccount.accountType !== AccountType.NodeRewardReceipt &&
           wrappedEVMAccount.accountType !== AccountType.DevAccount
         )
@@ -5358,10 +6508,7 @@ const shardusSetup = (): void => {
         //accounts[shardusAddress] = wrappedEVMAccount
         shardus.setDebugSetLastAppAwait(`setAccountData.setAccount(${shardusAddress})`)
         await AccountsStorage.setAccount(shardusAddress, wrappedEVMAccount)
-        shardus.setDebugSetLastAppAwait(
-          `setAccountData.setAccount(${shardusAddress})`,
-          DebugComplete.Completed
-        )
+        shardus.setDebugSetLastAppAwait(`setAccountData.setAccount(${shardusAddress})`, DebugComplete.Completed)
       }
     },
     async getRelevantData(accountId, timestampedTx, appData) {
@@ -5375,21 +6522,9 @@ const shardusSetup = (): void => {
         let accountCreated = false
         //let wrappedEVMAccount = accounts[accountId]
         shardus.setDebugSetLastAppAwait('getRelevantData.AccountsStorage.getAccount 4')
-        let wrappedEVMAccount: NetworkAccount | WrappedEVMAccount = await AccountsStorage.getAccount(
-          accountId
-        )
-        shardus.setDebugSetLastAppAwait(
-          'getRelevantData.AccountsStorage.getAccount 4',
-          DebugComplete.Completed
-        )
-        if (internalTx.internalTXType === InternalTXType.SetGlobalCodeBytes) {
-          if (wrappedEVMAccount == null) {
-            accountCreated = true
-          }
-          if (internalTx.accountData) {
-            wrappedEVMAccount = internalTx.accountData
-          }
-        }
+        let wrappedEVMAccount: NetworkAccount | WrappedEVMAccount = await AccountsStorage.getAccount(accountId)
+        shardus.setDebugSetLastAppAwait('getRelevantData.AccountsStorage.getAccount 4', DebugComplete.Completed)
+        // SetGlobalCodeBytes case removed - deprecated flag
         if (internalTx.internalTXType === InternalTXType.InitNetwork) {
           if (!wrappedEVMAccount) {
             if (accountId === networkAccount) {
@@ -5415,7 +6550,8 @@ const shardusSetup = (): void => {
             if (accountId === networkAccount) {
               throw Error(`Network Account is not allowed to sign this ${accountId}`)
             } else if (shardus.getDevPublicKey(accountId)) {
-              throw Error(`Dev Account is not found ${accountId}`)
+              wrappedEVMAccount = await createNetworkAccount(accountId, config, shardus.p2p.isFirstSeed)
+              accountCreated = true
             }
             // I think we don't need it now, the dev Key is checked on the validateTxnFields
             // else {
@@ -5452,13 +6588,11 @@ const shardusSetup = (): void => {
             }
           }
         }
-        if (internalTx.internalTXType === InternalTXType.SetCertTime) {
+        if (isSetCertTimeTx(internalTx)) {
           if (!wrappedEVMAccount) {
             // Node Account or EVM Account(Nominator) has to be already created at this point.
             if (accountId === internalTx.nominee) {
-              throw Error(
-                `Node Account <nominee> is not found ${accountId}, tx: ${Utils.safeStringify(internalTx)}`
-              )
+              throw Error(`Node Account <nominee> is not found ${accountId}, tx: ${Utils.safeStringify(internalTx)}`)
             } else if (accountId === internalTx.nominator) {
               throw Error(`EVM Account <nominator> is not found ${accountId}`)
             }
@@ -5477,6 +6611,9 @@ const shardusSetup = (): void => {
         )
       }
       if (isDebugTx(tx)) {
+        if (!ShardeumFlags.debugTxEnabled) {
+          throw new Error(`Unable to get relevant data. Debug tx are disabled ${Utils.safeStringify(tx)}`)
+        }
         let accountCreated = false
         //let wrappedEVMAccount = accounts[accountId]
         /* prettier-ignore */ shardus.setDebugSetLastAppAwait(`getRelevantData.AccountsStorage.getAccount(${accountId}) 1`)
@@ -5684,6 +6821,7 @@ const shardusSetup = (): void => {
                 stake: BigInt(0),
                 nominee: '',
                 certExp: 0,
+                lastStakeTimestamp: 0,
                 operatorStats: {
                   totalNodeReward: BigInt(0),
                   totalNodePenalty: BigInt(0),
@@ -5743,11 +6881,7 @@ const shardusSetup = (): void => {
       if (ShardeumFlags.UseDBForAccounts === true) {
         //direct DB query
         const wrappedResults = []
-        const dbResults = await AccountsStorage.queryAccountsEntryByRanges(
-          accountStart,
-          accountEnd,
-          maxRecords
-        )
+        const dbResults = await AccountsStorage.queryAccountsEntryByRanges(accountStart, accountEnd, maxRecords)
 
         for (const wrappedEVMAccount of dbResults) {
           const wrapped = WrappedEVMAccountFunctions._shardusWrappedAccount(wrappedEVMAccount)
@@ -5811,6 +6945,7 @@ const shardusSetup = (): void => {
         updatedEVMAccount.accountType !== AccountType.NetworkAccount &&
         updatedEVMAccount.accountType !== AccountType.NodeAccount &&
         updatedEVMAccount.accountType !== AccountType.NodeAccount2 &&
+        updatedEVMAccount.accountType !== AccountType.SecureAccount &&
         updatedEVMAccount.accountType !== AccountType.NodeRewardReceipt &&
         updatedEVMAccount.accountType !== AccountType.DevAccount
       ) {
@@ -6087,11 +7222,8 @@ const shardusSetup = (): void => {
       for (const account of accountRecords) {
         const decodedAccount = account as AccountsEntry
         shardus.setDebugSetLastAppAwait(`setCachedRIAccountData(${decodedAccount.accountId})`)
-        setCachedRIAccount(decodedAccount)
-        shardus.setDebugSetLastAppAwait(
-          `setCachedRIAccountData(${decodedAccount.accountId})`,
-          DebugComplete.Completed
-        )
+        fireAndForget(() => setCachedRIAccount(decodedAccount))
+        shardus.setDebugSetLastAppAwait(`setCachedRIAccountData(${decodedAccount.accountId})`, DebugComplete.Completed)
       }
     },
     getNetworkAccount,
@@ -6110,9 +7242,10 @@ const shardusSetup = (): void => {
         if (type === 'sign-stake-cert') {
           if (nodesToSign != 5) return fail
           const stakeCert = appData as StakeCert
-          if (!stakeCert.nominator || !stakeCert.nominee || !stakeCert.stake || !stakeCert.certExp) {
-            nestedCountersInstance.countEvent('shardeum-staking', 'signAppData format failed')
-            /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`signAppData format failed ${type} ${Utils.safeStringify(stakeCert)} `)
+          const errors = verifyPayload(AJVSchemaEnum.StakeCert, stakeCert)
+          if (errors) {
+            nestedCountersInstance.countEvent('shardeum-staking', 'signAppData ajv verification failed')
+            /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`signAppData ajv verification failed - type: ${type} stakeCert: ${Utils.safeStringify(stakeCert)} errors: ${Utils.safeStringify(errors)}`)
             return fail
           }
           const currentTimestamp = shardeumGetTime()
@@ -6125,9 +7258,7 @@ const shardusSetup = (): void => {
           let minStakeRequired: bigint
           let stakeAmount: bigint
           try {
-            minStakeRequiredUsd = _base16BNParser(
-              AccountsStorage.cachedNetworkAccount.current.stakeRequiredUsd
-            )
+            minStakeRequiredUsd = _base16BNParser(AccountsStorage.cachedNetworkAccount.current.stakeRequiredUsd)
           } catch (e) {
             /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', 'signAppData' +
             ' stakeRequiredUsd parse error')
@@ -6135,10 +7266,7 @@ const shardusSetup = (): void => {
             return fail
           }
           try {
-            minStakeRequired = scaleByStabilityFactor(
-              minStakeRequiredUsd,
-              AccountsStorage.cachedNetworkAccount
-            )
+            minStakeRequired = scaleByStabilityFactor(minStakeRequiredUsd, AccountsStorage.cachedNetworkAccount)
           } catch (e) {
             /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', 'signAppData' +
             ' minStakeRequired parse error')
@@ -6168,9 +7296,7 @@ const shardusSetup = (): void => {
             }
             const nominatorEVMAccount = nominatorAccount.data as WrappedEVMAccount
             fixDeserializedWrappedEVMAccount(nominatorEVMAccount)
-            nominatorEVMAccount.operatorAccountInfo = fixBigIntLiteralsToBigInt(
-              nominatorEVMAccount.operatorAccountInfo
-            )
+            nominatorEVMAccount.operatorAccountInfo = fixBigIntLiteralsToBigInt(nominatorEVMAccount.operatorAccountInfo)
             if (!nominatorEVMAccount.operatorAccountInfo) {
               /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', 'operatorAccountInfo missing from nominator')
               /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`operatorAccountInfo missing from nominator ${type} ${Utils.safeStringify(stakeCert)} `)
@@ -6191,16 +7317,16 @@ const shardusSetup = (): void => {
           delete stakeCert.signs
           const signedCert: StakeCert = shardus.signAsNode(stakeCert)
           const result: ShardusTypes.SignAppDataResult = { success: true, signature: signedCert.sign }
-          if (ShardeumFlags.VerboseLogs)
-            console.log(`signAppData passed ${type} ${Utils.safeStringify(stakeCert)}`)
+          if (ShardeumFlags.VerboseLogs) console.log(`signAppData passed ${type} ${Utils.safeStringify(stakeCert)}`)
           nestedCountersInstance.countEvent('shardeum-staking', 'sign-stake-cert - passed')
           return result
         } else if (type === 'sign-remove-node-cert') {
           if (nodesToSign != 5) return fail
           const removeNodeCert = appData as RemoveNodeCert
-          if (!removeNodeCert.nodePublicKey || !removeNodeCert.cycle) {
-            nestedCountersInstance.countEvent('shardeum-remove-node', 'signAppData format failed')
-            /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`signAppData format failed ${type} ${Utils.safeStringify(removeNodeCert)} `)
+          const errors = verifyPayload(AJVSchemaEnum.RemoveNodeCert, removeNodeCert)
+          if (errors) {
+            nestedCountersInstance.countEvent('shardeum-remove-node', 'signAppData ajv verification failed')
+            /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`signAppData ajv verification failed - type: ${type} removeNodeCert: ${Utils.safeStringify(removeNodeCert)} errors: ${Utils.safeStringify(errors)}`)
             return fail
           }
           const latestCycles = shardus.getLatestCycles()
@@ -6218,9 +7344,7 @@ const shardusSetup = (): void => {
           let minStakeRequired: bigint
           let stakeAmount: bigint
           try {
-            minStakeRequiredUsd = _base16BNParser(
-              AccountsStorage.cachedNetworkAccount.current.stakeRequiredUsd
-            )
+            minStakeRequiredUsd = _base16BNParser(AccountsStorage.cachedNetworkAccount.current.stakeRequiredUsd)
           } catch (e) {
             /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-remove-node', 'signAppData' +
               ' stakeRequiredUsd parse error')
@@ -6228,10 +7352,7 @@ const shardusSetup = (): void => {
             return fail
           }
           try {
-            minStakeRequired = scaleByStabilityFactor(
-              minStakeRequiredUsd,
-              AccountsStorage.cachedNetworkAccount
-            )
+            minStakeRequired = scaleByStabilityFactor(minStakeRequiredUsd, AccountsStorage.cachedNetworkAccount)
           } catch (e) {
             /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-remove-node', 'signAppData' +
               ' minStakeRequired parse error')
@@ -6281,13 +7402,13 @@ const shardusSetup = (): void => {
     getSimpleTxDebugValue(timestampedTx) {
       //console.log(`getSimpleTxDebugValue: ${Utils.safeStringify(tx)}`)
 
-      if(timestampedTx == null){
+      if (timestampedTx == null) {
         return 'null'
       }
 
       try {
         //@ts-ignore
-        const tx = timestampedTx?.tx;
+        const tx = timestampedTx?.tx
         if (isInternalTx(tx)) {
           const internalTx = tx as InternalTx
           return `internalTX: ${InternalTXType[internalTx.internalTXType]} `
@@ -6305,7 +7426,7 @@ const shardusSetup = (): void => {
         }
       } catch (e) {
         //@ts-ignore
-        const tx = timestampedTx?.tx;
+        const tx = timestampedTx?.tx
         /* prettier-ignore */ if (logFlags.error) console.log(`getSimpleTxDebugValue failed: ${formatErrorMessage(e)}  tx:${Utils.safeStringify(tx)}`)
         return `error: ${e.message}`
       }
@@ -6341,11 +7462,11 @@ const shardusSetup = (): void => {
       const { tx } = timestampedTx
       const txId: string = generateTxId(tx)
 
-      if(isExecutionGroup){
+      if (isExecutionGroup) {
         //This next log is usefull but very heavy on the output lines:
         //Updating to be on only with verbose logs
         /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('running transactionReceiptPass', txId, tx, wrappedStates, applyResponse)
-        _transactionReceiptPass(tx, txId, wrappedStates, applyResponse)
+        fireAndForget(() => _transactionReceiptPass(tx, txId, wrappedStates, applyResponse))
       }
 
       //clear this out of the shardeum state map
@@ -6378,7 +7499,7 @@ const shardusSetup = (): void => {
         version,
         stakeCert,
         adminCert,
-        mustUseAdminCert,
+        isAdminCertUnexpired,
       }
       return joinData
     },
@@ -6394,37 +7515,97 @@ const shardusSetup = (): void => {
         /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`validateJoinRequest ${Utils.safeStringify(data)}`)
         if (!data.appJoinData) {
           /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`validateJoinRequest fail: !data.appJoinData`)
-          return {
-            success: false,
-            reason: `Join request node doesn't provide the app join data.`,
-            fatal: true,
-          }
+          return { success: false, reason: `Join request node doesn't provide the app join data.`, fatal: true }
         }
 
         const appJoinData = data.appJoinData as AppJoinData
-
+        const appJoinDataVersion = appJoinData.version
         const minVersion = AccountsStorage.cachedNetworkAccount.current.minVersion
-        if (!isEqualOrNewerVersion(minVersion, appJoinData.version)) {
-          /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`validateJoinRequest fail: old version`)
-          return {
-            success: false,
-            reason: `version number is old. minVersion is ${minVersion}. Join request node app version is ${appJoinData.version}`,
-            fatal: true,
+        const latestVersion = AccountsStorage.cachedNetworkAccount.current.latestVersion
+
+        // Min version reasons we can't validate the join request.
+        const minVersionValidationResult = meetsMinimumVersion(minVersion, appJoinDataVersion)
+        if (minVersionValidationResult !== VersionValidationResult.Success) {
+          switch (minVersionValidationResult) {
+            case VersionValidationResult.ComparisonFailed:
+              return {
+                success: false,
+                reason: `validateJoinRequest: Standby node version: ${appJoinDataVersion} failed to meet min version ${minVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.ControlVersionParseFailure:
+              return {
+                success: false,
+                reason: `validateJoinRequest: Failed to parse minVersion ${minVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.InvalidControlVersion:
+              return {
+                success: false,
+                reason: `validateJoinRequest: Failed to validate minVersion ${minVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.TestVersionParseFailure:
+              return {
+                success: false,
+                reason: `validateJoinRequest: Failed to parse appJoinDataVersion ${appJoinDataVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.InvalidTestVersion:
+              return {
+                success: false,
+                reason: `validateJoinRequest: Failed to validate appJoinDataVersion ${appJoinDataVersion}`,
+                fatal: true,
+              }
+            default:
+              return {
+                success: false,
+                reason: `validateJoinRequest: Unexpected validation result ${minVersionValidationResult} - minVersion: ${minVersion} appJoinDataVersion: ${appJoinDataVersion}`,
+                fatal: true,
+              }
           }
         }
 
-        const latestVersion = AccountsStorage.cachedNetworkAccount.current.latestVersion
-
-        if (
-          latestVersion &&
-          appJoinData.version &&
-          !isEqualOrOlderVersion(latestVersion, appJoinData.version)
-        ) {
-          /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`validateJoinRequest fail: version number is newer than latest`)
-          return {
-            success: false,
-            reason: `version number is newer than latest. The latest allowed app version is ${latestVersion}. Join request node app version is ${appJoinData.version}`,
-            fatal: true,
+        // Max version reasons we can't validate the join request.
+        const latestVersionValidationResult = isWithinMaximumVersion(latestVersion, appJoinDataVersion)
+        if (latestVersionValidationResult !== VersionValidationResult.Success) {
+          switch (latestVersionValidationResult) {
+            case VersionValidationResult.ComparisonFailed:
+              return {
+                success: false,
+                reason: `validateJoinRequest: Standby node version: ${appJoinDataVersion} exceeds latestVersion ${latestVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.ControlVersionParseFailure:
+              return {
+                success: false,
+                reason: `validateJoinRequest: Failed to parse latestVersion ${latestVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.InvalidControlVersion:
+              return {
+                success: false,
+                reason: `validateJoinRequest: Failed to validate latestVersion ${latestVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.TestVersionParseFailure:
+              return {
+                success: false,
+                reason: `validateJoinRequest: Failed to parse appJoinDataVersion ${appJoinDataVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.InvalidTestVersion:
+              return {
+                success: false,
+                reason: `validateJoinRequest: Failed to validate appJoinDataVersion ${appJoinDataVersion}`,
+                fatal: true,
+              }
+            default:
+              return {
+                success: false,
+                reason: `validateJoinRequest: Unexpected validation result ${latestVersionValidationResult} - latestVersion: ${latestVersion} appJoinDataVersion: ${appJoinDataVersion}`,
+                fatal: true,
+              }
           }
         }
 
@@ -6432,11 +7613,11 @@ const shardusSetup = (): void => {
         const numTotalNodes = latestCycle.active + latestCycle.syncing // total number of nodes in the network
 
         // Staking is only enabled when flag is on and
-        const stakingEnabled =
-          ShardeumFlags.StakingEnabled && numActiveNodes >= ShardeumFlags.minActiveNodesForStaking
+        const stakingEnabled = ShardeumFlags.StakingEnabled && numActiveNodes >= ShardeumFlags.minActiveNodesForStaking
 
+        // there is no flag to turn off golden ticket if we want to
         //Checks for golden ticket
-        if (appJoinData.adminCert?.goldenTicket === true && appJoinData.mustUseAdminCert === true) {
+        if (appJoinData.adminCert?.goldenTicket === true) {
           const adminCert: AdminCert = appJoinData.adminCert
           /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-mode', 'validateJoinRequest: Golden ticket is enabled, node about to enter processing check')
 
@@ -6491,6 +7672,8 @@ const shardusSetup = (): void => {
           }
         }
 
+        // The below block has basically the same logic as the above block. Do we even want to use admin certs for anything other than GT nodes?
+        // if not, we should remove it
         // if condition true and if none of this triggers it'll go past the staking checks and return true...
         if (
           stakingEnabled &&
@@ -6560,8 +7743,8 @@ const shardusSetup = (): void => {
         ) {
           /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', 'validating join request with staking enabled')
 
-          if (appJoinData.mustUseAdminCert) {
-            /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', 'validateJoinRequest fail: appJoinData.mustUseAdminCert')
+          if (appJoinData.isAdminCertUnexpired) {
+            /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', 'validateJoinRequest fail: appJoinData.isAdminCertUnexpired')
             return {
               success: false,
               reason: 'Join Request wont have a stake certificate',
@@ -6619,13 +7802,8 @@ const shardusSetup = (): void => {
             }
           }
 
-          const minStakeRequiredUsd = _base16BNParser(
-            AccountsStorage.cachedNetworkAccount.current.stakeRequiredUsd
-          )
-          const minStakeRequired = scaleByStabilityFactor(
-            minStakeRequiredUsd,
-            AccountsStorage.cachedNetworkAccount
-          )
+          const minStakeRequiredUsd = _base16BNParser(AccountsStorage.cachedNetworkAccount.current.stakeRequiredUsd)
+          const minStakeRequired = scaleByStabilityFactor(minStakeRequiredUsd, AccountsStorage.cachedNetworkAccount)
 
           const stakedAmount = _base16BNParser(stake_cert.stake)
 
@@ -6681,42 +7859,105 @@ const shardusSetup = (): void => {
             fatal: true,
           }
         }
-        const { appData } = data
-        const { minVersion } = AccountsStorage.cachedNetworkAccount.current.archiver
-        if (!isEqualOrNewerVersion(minVersion, appData.version)) {
-          /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`validateArchiverJoinRequest() fail: old version`)
-          return {
-            success: false,
-            reason: `Archiver Version number is old. Our Archiver version is: ${devDependencies['@shardus/archiver']}. Join Archiver app version is ${appData.version}`,
-            fatal: true,
+
+        const appDataVersion = data.appData.version
+        const minVersion = AccountsStorage.cachedNetworkAccount.current.archiver.minVersion
+        const latestVersion = AccountsStorage.cachedNetworkAccount.current.archiver.latestVersion
+
+        // Min version reasons we can't validate the archiver join request.
+        const minVersionValidationResult = meetsMinimumVersion(minVersion, appDataVersion)
+        if (minVersionValidationResult !== VersionValidationResult.Success) {
+          switch (minVersionValidationResult) {
+            case VersionValidationResult.ComparisonFailed:
+              return {
+                success: false,
+                reason: `validateArchiverJoinRequest: Archiver node version: ${appDataVersion} failed to meet min version ${minVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.ControlVersionParseFailure:
+              return {
+                success: false,
+                reason: `validateArchiverJoinRequest: Failed to parse minVersion ${minVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.InvalidControlVersion:
+              return {
+                success: false,
+                reason: `validateArchiverJoinRequest: Failed to validate minVersion ${minVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.TestVersionParseFailure:
+              return {
+                success: false,
+                reason: `validateArchiverJoinRequest: Failed to parse appJoinDataVersion ${appDataVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.InvalidTestVersion:
+              return {
+                success: false,
+                reason: `validateArchiverJoinRequest: Failed to validate appJoinDataVersion ${appDataVersion}`,
+                fatal: true,
+              }
+            default:
+              return {
+                success: false,
+                reason: `validateArchiverJoinRequest: Unexpected validation result ${minVersionValidationResult} - minVersion: ${minVersion} appJoinDataVersion: ${appDataVersion}`,
+                fatal: true,
+              }
           }
         }
 
-        const { latestVersion } = AccountsStorage.cachedNetworkAccount.current.archiver
-        if (latestVersion && appData.version && !isEqualOrOlderVersion(latestVersion, appData.version)) {
-          /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`validateArchiverJoinRequest() fail: version number is newer than latest`)
-          return {
-            success: false,
-            reason: `Archiver Version number is newer than latest. The latest allowed Archiver version is ${latestVersion}. Join Archiver app version is ${appData.version}`,
-            fatal: true,
+        // Max version reasons we can't validate the archiverjoin request.
+        const latestVersionValidationResult = isWithinMaximumVersion(latestVersion, appDataVersion)
+        if (latestVersionValidationResult !== VersionValidationResult.Success) {
+          switch (latestVersionValidationResult) {
+            case VersionValidationResult.ComparisonFailed:
+              return {
+                success: false,
+                reason: `validateArchiverJoinRequest: Archiver node version: ${appDataVersion} exceeds latestVersion ${latestVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.ControlVersionParseFailure:
+              return {
+                success: false,
+                reason: `validateArchiverJoinRequest: Failed to parse latestVersion ${latestVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.InvalidControlVersion:
+              return {
+                success: false,
+                reason: `validateArchiverJoinRequest: Failed to validate latestVersion ${latestVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.TestVersionParseFailure:
+              return {
+                success: false,
+                reason: `validateArchiverJoinRequest: Failed to parse appJoinDataVersion ${appDataVersion}`,
+                fatal: true,
+              }
+            case VersionValidationResult.InvalidTestVersion:
+              return {
+                success: false,
+                reason: `validateArchiverJoinRequest: Failed to validate appJoinDataVersion ${appDataVersion}`,
+                fatal: true,
+              }
+            default:
+              return {
+                success: false,
+                reason: `validateArchiverJoinRequest: Unexpected validation result ${latestVersionValidationResult} - latestVersion: ${latestVersion} appJoinDataVersion: ${appDataVersion}`,
+                fatal: true,
+              }
           }
         }
+
         /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`validateArchiverJoinRequest() Successful!`)
-        return {
-          success: true,
-          reason: 'Archiver-Join Request Validated!',
-          fatal: false,
-        }
+        return { success: true, reason: 'Archiver-Join Request Validated!', fatal: false }
       } catch (e) {
         /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`validateArchiverJoinRequest exception: ${e}`)
-        return {
-          success: false,
-          reason: `validateArchiverJoinRequest fail: exception: ${e}`,
-          fatal: true,
-        }
+        return { success: false, reason: `validateArchiverJoinRequest fail: exception: ${e}`, fatal: true }
       }
     },
-    // Update the activeNodes type here; We can import from P2P.P2PTypes.Node from '@shardus/type' lib but seems it's not installed yet
+    // Update the activeNodes type here; We can import from P2P.P2PTypes.Node from '@shardeum-foundation/lib-types' lib but seems it's not installed yet
     async isReadyToJoin(
       latestCycle: ShardusTypes.Cycle,
       publicKey: string,
@@ -6725,6 +7966,7 @@ const shardusSetup = (): void => {
     ): Promise<boolean> {
       const currentTime = Date.now()
       let networkAccount = null
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`isReadyToJoin cachedNetworkAccount 1 ${Utils.safeStringify(cachedNetworkAccount)}`)
       if (currentTime < cacheExpirationTimestamp && cachedNetworkAccount) {
         // Use cached result if it's still valid
         networkAccount = cachedNetworkAccount
@@ -6738,29 +7980,53 @@ const shardusSetup = (): void => {
         /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`isReadyToJoin fetched new network account ${Utils. safeStringify(networkAccount)}`)
       }
 
+      /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`isReadyToJoin cachedNetworkAccount 2 ${Utils.safeStringify(cachedNetworkAccount)}`)
+
       if (initialNetworkParamters && networkAccount) {
-        if (
-          !isValidVersion(
-            networkAccount.data.current.minVersion,
-            networkAccount.data.current.latestVersion,
-            version
-          )
-        ) {
-          const tag = 'version out-of-date; please update and restart'
-          const message = 'node version is out-of-date; please update node to latest version'
+        //error out nodes in debug mode for production networks to prevent joining
+        if (networkAccount.data.mode === ServerMode.Release && config.server.mode !== ServerMode.Release) {
+          const tag = `wrong mode; please update and restart`
+          const message = `node mode must be in release mode; please update the node mode`
           shardus.shutdownFromDapp(tag, message, false)
           return false
         }
+
+        const nodeVersion = version
+        const minVersion = networkAccount.data.current.minVersion
+        const latestVersion = networkAccount.data.current.latestVersion
+
+        // Error out if our node version doesn't meet the min version (it's too old)
+        const minVersionValidationResult = meetsMinimumVersion(minVersion, nodeVersion)
+        if (minVersionValidationResult !== VersionValidationResult.Success) {
+          const tag = `isReadyToJoin: Not ready to join`
+          const message = `Node version (${nodeVersion}) does not meet minimum required version (${minVersion}); Please install version (${latestVersion})`
+          shardus.shutdownFromDapp(tag, message, false)
+          return false
+        }
+
+        // Error out if our node version exceeds the max version (it's too new)
+        const latestVersionValidationResult = isWithinMaximumVersion(latestVersion, nodeVersion)
+        if (latestVersionValidationResult !== VersionValidationResult.Success) {
+          const tag = `isReadyToJoin: Not ready to join`
+          const message = `Node version (${nodeVersion}) exceeds maximum allowed version (${latestVersion}); Please install version (${latestVersion})`
+          shardus.shutdownFromDapp(tag, message, false)
+          return false
+        }
+      } else {
+        // There are important roadblocks checks above for when we do have the network account loaded
+        // we should not skip ahead until we are passing the if condition above
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `network account not available yet`)
+        return false
       }
 
       isReadyToJoinLatestValue = false
-      mustUseAdminCert = false
+      isAdminCertUnexpired = false
 
       //process golden ticket first
       if (adminCert && adminCert.certExp > Date.now() && adminCert?.goldenTicket === true) {
         /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log('Join req with admincert and golden ticket')
         isReadyToJoinLatestValue = true
-        mustUseAdminCert = true
+        isAdminCertUnexpired = true
         /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', 'goldenTicket available, isReadyToJoin = true')
         return true
       }
@@ -6785,7 +8051,7 @@ const shardusSetup = (): void => {
           /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`checkAdminCert ${Utils. safeStringify(adminCert)}`)
           if (adminCert.certExp > shardeumGetTime()) {
             isReadyToJoinLatestValue = true
-            mustUseAdminCert = true
+            isAdminCertUnexpired = true
             /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', 'valid admin cert, isReadyToJoin = true')
             /* prettier-ignore */ if (logFlags.important_as_error) console.log('valid admin cert, isReadyToJoin = true')
             return true
@@ -6804,7 +8070,7 @@ const shardusSetup = (): void => {
       }
       if (adminCert && !ShardeumFlags.AdminCertEnabled) {
         /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', 'adminCert present but AdminCertEnabled=false')
-        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`validateJoinRequest: AdminCert available but not utilized due to configuration`)
+        /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`isReadyToJoin: AdminCert available but not utilized due to configuration`)
       }
 
       /* prettier-ignore */ if (logFlags.important_as_error) console.log(`Running isReadyToJoin cycle:${latestCycle.counter} publicKey: ${publicKey}`)
@@ -6859,11 +8125,9 @@ const shardusSetup = (): void => {
         nestedCountersInstance.countEvent('shardeum-staking', `stakeCert is not null`)
 
         const remainingValidTime = stakeCert.certExp - shardeumGetTime()
-        const certStartTimestamp =
-          stakeCert.certExp - getCertCycleDuration() * ONE_SECOND * latestCycle.duration
+        const certStartTimestamp = stakeCert.certExp - getCertCycleDuration() * ONE_SECOND * latestCycle.duration
         const certEndTimestamp = stakeCert.certExp
-        const expiredPercentage =
-          (shardeumGetTime() - certStartTimestamp) / (certEndTimestamp - certStartTimestamp)
+        const expiredPercentage = (shardeumGetTime() - certStartTimestamp) / (certEndTimestamp - certStartTimestamp)
         const isExpiringSoon = expiredPercentage >= (ShardeumFlags.fixCertExpTiming ? 0.7 : 0.9) // only renew
         // if the cert is expired 70% or more
         /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`cert != null, remainingValidTime: ${remainingValidTime}, expiredPercentage: ${expiredPercentage}, isExpiringSoon: ${isExpiringSoon}`)
@@ -6947,11 +8211,9 @@ const shardusSetup = (): void => {
         }
         const remainingValidTime = signedStakeCert.certExp - shardeumGetTime()
 
-        const certStartTimestamp =
-          signedStakeCert.certExp - getCertCycleDuration() * ONE_SECOND * latestCycle.duration
+        const certStartTimestamp = signedStakeCert.certExp - getCertCycleDuration() * ONE_SECOND * latestCycle.duration
         const certEndTimestamp = signedStakeCert.certExp
-        const expiredPercentage =
-          (shardeumGetTime() - certStartTimestamp) / (certEndTimestamp - certStartTimestamp)
+        const expiredPercentage = (shardeumGetTime() - certStartTimestamp) / (certEndTimestamp - certStartTimestamp)
         const isNewCertExpiringSoon = expiredPercentage >= 0.7
         /* prettier-ignore */ if (logFlags.important_as_error) console.log(`stakeCert received. remainingValidTime: ${remainingValidTime} expiredPercent: ${expiredPercentage}, isNewCertExpiringSoon: ${isNewCertExpiringSoon}`)
 
@@ -6991,6 +8253,10 @@ const shardusSetup = (): void => {
           return true
         }
       }
+
+      // avoid returning undefined, what if the calling code was refactored to check "=== false"...
+      /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum-staking', `end of function with no earlier return`)
+      return false
     },
     getNodeInfoAppData() {
       let minVersion = ''
@@ -7009,167 +8275,194 @@ const shardusSetup = (): void => {
         latestVersion,
         operatorCLIVersion,
         operatorGUIVersion,
+        appStartupTimestamp,
       }
       return shardeumNodeInfo
     },
     async eventNotify(data: ShardusTypes.ShardusEvent) {
-      if (ShardeumFlags.StakingEnabled === false) return
-      if (ShardeumFlags.VerboseLogs) console.log(`Running eventNotify`, data)
+      try {
+        if (ShardeumFlags.StakingEnabled === false) return
+        if (ShardeumFlags.VerboseLogs) console.log(`Running eventNotify`, data)
 
-      const nodeId = shardus.getNodeId()
-      const node = shardus.getNode(nodeId)
+        const nodeId = shardus.getNodeId()
+        const node = shardus.getNode(nodeId)
 
-      // skip for own node
-      if (data.nodeId === nodeId) {
-        return
-      }
-
-      if (node == null) {
-        if (ShardeumFlags.VerboseLogs) console.log(`node is null`, nodeId)
-        return
-      }
-
-      // We can skip staking related txs for the first node
-      if (shardus.p2p.isFirstSeed) {
-        //only skip events for our node, test redundant now
-        if (data.nodeId === nodeId) {
+        console.log('eventNotify', data.type, data.publicKey)
+        // skip for own node
+        if (!shardus.p2p.isFirstSeed && data.nodeId === nodeId && data.type !== 'node-activated') {
+          console.log('eventNotify', 'skipping for own node', data.type, data.publicKey)
           return
         }
-      }
 
-      if (node.status !== 'active') {
-        /* prettier-ignore */ if (logFlags.dapp_verbose) console.log('This node is not active yet')
-        return
-      }
-
-      const eventType = data.type
-      nestedCountersInstance.countEvent('eventNotify', `eventType: ${eventType}`)
-
-      // Waiting a bit here to make sure that shardus.getLatestCycles gives the latest cycle
-      await sleep(1000)
-      const latestCycles: ShardusTypes.Cycle[] = shardus.getLatestCycles(10)
-      const currentCycle = latestCycles[0]
-      if (!currentCycle) {
-        /* prettier-ignore */ if (logFlags.error) console.log('No cycle records found', latestCycles)
-        return
-      }
-
-      // TODO: see if it's fine; what if getClosestNodes gives only recently activatd nodes
-      // skip if this node is also activated in the same cycle
-      const currentlyActivatedNode = currentCycle.activated.includes(nodeId)
-      if (currentlyActivatedNode) return
-
-      if (eventType === 'node-activated') {
-        const activeNodesCount = currentCycle.active
-        const stakingEnabled = activeNodesCount >= ShardeumFlags.minActiveNodesForStaking
-        // Skip initRewardTimes if activeNodesCount is less than minActiveNodesForStaking
-        if (!stakingEnabled) {
+        if (node == null) {
+          if (ShardeumFlags.VerboseLogs) console.log(`node is null`, data.publicKey)
+          console.log('eventNotify', 'node is null', data.publicKey)
           return
         }
-        nestedCountersInstance.countEvent('shardeum-staking', `node-activated: injectInitRewardTimesTx`)
 
-        //TODO need retry on this also
-        // Limit the nodes that send this to the 5 closest to the node id
-        const closestNodes = shardus.getClosestNodes(data.publicKey, 5)
-        const ourId = shardus.getNodeId()
-        for (const id of closestNodes) {
-          if (id === ourId) {
-            const result = await InitRewardTimesTx.injectInitRewardTimesTx(shardus, data)
-            /* prettier-ignore */ if (logFlags.dapp_verbose) console.log('INJECTED_INIT_REWARD_TIMES_TX', result)
-          }
+        if (node.status !== 'active' && data.type !== 'node-activated') {
+          /* prettier-ignore */ if (logFlags.dapp_verbose) console.log('This node is not active yet')
+          console.log('eventNotify', 'This node is not active yet', data.publicKey)
+          return
         }
-      } else if (eventType === 'node-deactivated') {
-        // todo: aamir check the timestamp and cycle the first time we see this event
-        nestedCountersInstance.countEvent('shardeum-staking', `node-deactivated: injectClaimRewardTx`)
 
-        // Limit the nodes that send this to the 5 closest to the node id
-        const closestNodes = shardus.getClosestNodes(data.publicKey, 5)
-        const ourId = shardus.getNodeId()
-        for (const id of closestNodes) {
-          if (id === ourId) {
-            const result = await injectClaimRewardTxWithRetry(shardus, data)
-            /* prettier-ignore */ if (logFlags.dapp_verbose) console.log('INJECTED_CLAIM_REWARD_TX', result)
-          }
-        }
-      } else if (
-        eventType === 'node-left-early' &&
-        ShardeumFlags.enableNodeSlashing === true &&
-        AccountsStorage.cachedNetworkAccount.current.slashing.enableLeftNetworkEarly
-      ) {
-        let nodeLostCycle
-        let nodeDroppedCycle
-        for (let i = 0; i < latestCycles.length; i++) {
-          const cycle = latestCycles[i]
-          if (cycle == null) continue
-          if (cycle.apoptosized.includes(data.nodeId)) {
-            nodeDroppedCycle = cycle.counter
-          } else if (cycle.lost.includes(data.nodeId)) {
-            nodeLostCycle = cycle.counter
-          }
-        }
-        if (nodeLostCycle && nodeDroppedCycle && nodeLostCycle < nodeDroppedCycle) {
-          const violationData: LeftNetworkEarlyViolationData = {
-            nodeLostCycle,
-            nodeDroppedCycle,
-            nodeDroppedTime: data.time,
-          }
-          nestedCountersInstance.countEvent('shardeum-staking', `node-left-early: injectPenaltyTx`)
+        const eventType = data.type
+        nestedCountersInstance.countEvent('eventNotify', `eventType: ${eventType}`)
 
-          await PenaltyTx.injectPenaltyTX(shardus, data, violationData)
-        } else {
-          nestedCountersInstance.countEvent('shardeum-staking', `node-left-early: event skipped`)
-          /* prettier-ignore */ if (logFlags.dapp_verbose) console.log(`Shardeum node-left-early event skipped`, data, nodeLostCycle, nodeDroppedCycle)
+        // Waiting a bit here to make sure that shardus.getLatestCycles gives the latest cycle
+        await sleep(1000)
+        const latestCycles: ShardusTypes.Cycle[] = shardus.getLatestCycles(10)
+        const currentCycle = latestCycles[0]
+        if (!currentCycle) {
+          /* prettier-ignore */ if (logFlags.error) console.log('No cycle records found', latestCycles)
+          console.log('eventNotify', 'No cycle records found', latestCycles, eventType, data.publicKey)
+          return
         }
-      } else if (
-        eventType === 'node-sync-timeout' &&
-        ShardeumFlags.enableNodeSlashing === true &&
-        AccountsStorage.cachedNetworkAccount.current.slashing.enableSyncTimeout
-      ) {
-        let violationData: SyncingTimeoutViolationData
-        for (let i = 0; i < latestCycles.length; i++) {
-          const cycle = latestCycles[i]
-          if (cycle == null) continue
-          if (cycle.lostSyncing.includes(data.nodeId) && cycle.counter === data.cycleNumber) {
-            violationData = {
-              nodeLostCycle: data.cycleNumber,
+
+        // TODO: see if it's fine; what if getClosestNodes gives only recently activatd nodes
+        // skip if this node is also activated in the same cycle
+        const currentlyActivatedNode = currentCycle.activated.includes(nodeId)
+        if (currentlyActivatedNode) {
+          console.log('eventNotify', 'skipping for currentlyActivatedNode', data.publicKey, eventType)
+          return
+        }
+
+        if (eventType === 'node-activated') {
+          const closestNodes = shardus.getClosestNodes(data.publicKey, 5)
+          const ourId = shardus.getNodeId()
+          for (const id of closestNodes) {
+            if (id === ourId) {
+              nestedCountersInstance.countEvent('shardeum-staking', `${eventType}: injectInitRewardTimesTx`)
+              const txData = {
+                startTime: data.time,
+                publicKey: data.publicKey,
+                nodeId: data.nodeId,
+              } as NodeInitTxData
+              console.log('node-activated', 'injectInitRewardTimesTx', data.publicKey, txData)
+              fireAndForget(() =>
+                shardus.serviceQueue.addNetworkTx('nodeInitReward', shardus.signAsNode(txData), data.publicKey)
+              )
+            }
+          }
+        } else if (eventType === 'node-deactivated') {
+          // todo: aamir check the timestamp and cycle the first time we see this event
+          // Limit the nodes that send this to the 5 closest to the node id
+          const closestNodes = shardus.getClosestNodes(data.publicKey, 5)
+          const ourId = shardus.getNodeId()
+          for (const id of closestNodes) {
+            if (id === ourId) {
+              nestedCountersInstance.countEvent('shardeum-staking', `${eventType}: injectClaimRewardTx`)
+              const txData = {
+                endTime: data.time,
+                publicKey: data.publicKey,
+                nodeId: data.nodeId,
+              } as NodeRewardTxData
+              console.log('node-deactivates', 'injectClaimRewardTx', data.publicKey, txData)
+              fireAndForget(() =>
+                shardus.serviceQueue.addNetworkTx('nodeReward', shardus.signAsNode(txData), data.publicKey)
+              )
+            }
+          }
+        } else if (
+          eventType === 'node-left-early' &&
+          AccountsStorage.cachedNetworkAccount.current.enableNodeSlashing === true &&
+          AccountsStorage.cachedNetworkAccount.current.slashing.enableLeftNetworkEarlySlashing
+        ) {
+          let nodeLostCycle
+          let nodeDroppedCycle
+          for (let i = 0; i < latestCycles.length; i++) {
+            const cycle = latestCycles[i]
+            if (cycle == null) continue
+            if (cycle.apoptosized.includes(data.nodeId)) {
+              nodeDroppedCycle = cycle.counter
+            } else if (cycle.lost.includes(data.nodeId)) {
+              nodeLostCycle = cycle.counter
+            }
+          }
+          if (nodeLostCycle && nodeDroppedCycle && nodeLostCycle < nodeDroppedCycle) {
+            const violationData: LeftNetworkEarlyViolationData = {
+              nodeLostCycle,
+              nodeDroppedCycle,
               nodeDroppedTime: data.time,
             }
-            nestedCountersInstance.countEvent('shardeum-staking', `node-sync-timeout: injectPenaltyTx`)
+            nestedCountersInstance.countEvent('shardeum-staking', `node-left-early: injectPenaltyTx`)
 
             await PenaltyTx.injectPenaltyTX(shardus, data, violationData)
+          } else {
+            nestedCountersInstance.countEvent('shardeum-staking', `node-left-early: event skipped`)
+            /* prettier-ignore */ if (logFlags.dapp_verbose) console.log(`Shardeum node-left-early event skipped`, data, nodeLostCycle, nodeDroppedCycle)
           }
-        }
-        if (!violationData) {
-          console.log(
-            `node-sync-timeout validation failed: Node-ID: (${data.nodeId}) not found in lostSyncing`
-          )
-          return
-        }
-      } else if (
-        eventType === 'node-refuted' &&
-        ShardeumFlags.enableNodeSlashing === true &&
-        AccountsStorage.cachedNetworkAccount.current.slashing.enableNodeRefuted
-      ) {
-        let nodeRefutedCycle
-        for (let i = 0; i < latestCycles.length; i++) {
-          const cycle = latestCycles[i]
-          if (cycle == null) continue
-          if (cycle.refuted.includes(data.nodeId)) {
-            nodeRefutedCycle = cycle.counter
-          }
-        }
-        if (nodeRefutedCycle === data.cycleNumber) {
-          const violationData: NodeRefutedViolationData = {
-            nodeRefutedCycle: nodeRefutedCycle,
-            nodeRefutedTime: data.time,
-          }
-          nestedCountersInstance.countEvent('shardeum-staking', `node-refuted: injectPenaltyTx`)
+        } else if (
+          eventType === 'node-sync-timeout' &&
+          AccountsStorage.cachedNetworkAccount.current.enableNodeSlashing === true &&
+          AccountsStorage.cachedNetworkAccount.current.slashing.enableSyncTimeoutSlashing
+        ) {
+          let violationData: SyncingTimeoutViolationData
+          for (let i = 0; i < latestCycles.length; i++) {
+            const cycle = latestCycles[i]
+            if (cycle == null) continue
+            if (cycle.lostSyncing.includes(data.nodeId) && cycle.counter === data.cycleNumber) {
+              violationData = {
+                nodeLostCycle: data.cycleNumber,
+                nodeDroppedTime: data.time,
+              }
+              nestedCountersInstance.countEvent('shardeum-staking', `node-sync-timeout: injectPenaltyTx`)
 
-          await PenaltyTx.injectPenaltyTX(shardus, data, violationData)
-        } else {
-          nestedCountersInstance.countEvent('shardeum-staking', `node-refuted: event skipped`)
-          /* prettier-ignore */ if (logFlags.dapp_verbose) console.log(`Shardeum node-refuted event skipped`, data, nodeRefutedCycle)
+              await PenaltyTx.injectPenaltyTX(shardus, data, violationData)
+            }
+          }
+          if (!violationData) {
+            console.log(`node-sync-timeout validation failed: Node-ID: (${data.nodeId}) not found in lostSyncing`)
+            return
+          }
+        } else if (
+          eventType === 'node-refuted' &&
+          AccountsStorage.cachedNetworkAccount.current.enableNodeSlashing === true &&
+          AccountsStorage.cachedNetworkAccount.current.slashing.enableNodeRefutedSlashing
+        ) {
+          let nodeRefutedCycle
+          for (let i = 0; i < latestCycles.length; i++) {
+            const cycle = latestCycles[i]
+            if (cycle == null) continue
+            if (cycle.refuted.includes(data.nodeId)) {
+              nodeRefutedCycle = cycle.counter
+            }
+          }
+          if (nodeRefutedCycle === data.cycleNumber) {
+            const violationData: NodeRefutedViolationData = {
+              nodeRefutedCycle: nodeRefutedCycle,
+              nodeRefutedTime: data.time,
+            }
+            nestedCountersInstance.countEvent('shardeum-staking', `node-refuted: injectPenaltyTx`)
+
+            await PenaltyTx.injectPenaltyTX(shardus, data, violationData)
+          } else {
+            nestedCountersInstance.countEvent('shardeum-staking', `node-refuted: event skipped`)
+            /* prettier-ignore */ if (logFlags.dapp_verbose) console.log(`Shardeum node-refuted event skipped`, data, nodeRefutedCycle)
+          }
+        } else if (eventType === 'try-network-transaction') {
+          /* prettier-ignore */ if (logFlags.dapp_verbose) console.log('shardeum-event', `try-network-transaction`, safeStringify(data))
+          nestedCountersInstance.countEvent('shardeum-event', `try-network-transaction`)
+          if (data?.additionalData.type === 'nodeReward') {
+            console.log('shardeum-event', `running injectClaimrewardTxWithRetry nodeReward`, safeStringify(data))
+            console.log('nodereward tx data 1', data.additionalData.hash)
+            if (shardus.fastIsPicked(1)) {
+              console.log('nodereward tx data 2', data.additionalData.hash)
+              const result = await injectClaimRewardTx(shardus, data)
+              /* prettier-ignore */ if (logFlags.dapp_verbose) console.log('INJECTED_CLAIM_REWARD_TX',result)
+            }
+          } else if (data?.additionalData.type === 'nodeInitReward') {
+            /* prettier-ignore */ if (logFlags.dapp_verbose) console.log('shardeum-event', `running injectInitRewardTimesTx nodeInitReward`, safeStringify(data))
+            if (shardus.fastIsPicked(1)) {
+              console.log('nodeInitReward tx data 2', data.additionalData.hash)
+              const result = await InitRewardTimesTx.injectInitRewardTimesTx(shardus, data)
+              /* prettier-ignore */ if (logFlags.dapp_verbose) console.log('INJECTED_INIT_REWARD_TIMES_TX', result)
+            }
+          }
         }
+      } catch (e) {
+        /* prettier-ignore */ if (logFlags.error) console.log(`eventNotify exception: ${formatErrorMessage(e)}`)
+        /* prettier-ignore */ nestedCountersInstance.countEvent('shardeum', `eventNotify ${data?.type} ${e.message}`)
       }
     },
     // Note: this logic is added to the archive server; any changes here should have to be done in the archive server as well
@@ -7180,7 +8473,7 @@ const shardusSetup = (): void => {
         await this.patchAndUpdate(networkAccount.current, appData)
         // TODO: look into updating the timestamp also
         // Increase the timestamp by 1 second
-        // networkAccount.timestamp += ONE_SECOND ( this has issue when a newly joined node updates its config ) 
+        // networkAccount.timestamp += ONE_SECOND ( this has issue when a newly joined node updates its config )
         networkAccount.hash = WrappedEVMAccountFunctions._calculateAccountHash(networkAccount)
         account.stateId = networkAccount.hash
         account.timestamp = networkAccount.timestamp
@@ -7193,11 +8486,7 @@ const shardusSetup = (): void => {
       for (const [key, value] of Object.entries(changeObj)) {
         if (existingObject[key] != null) {
           if (typeof value === 'object') {
-            await this.patchAndUpdate(
-              existingObject[key],
-              value,
-              parentPath === '' ? key : parentPath + '.' + key
-            )
+            await this.patchAndUpdate(existingObject[key], value, parentPath === '' ? key : parentPath + '.' + key)
           } else {
             if (key === 'activeVersion') {
               await onActiveVersionChange(value as string)
@@ -7249,7 +8538,7 @@ const shardusSetup = (): void => {
         }
         // TODO: look into updating the timestamp also
         // Increase the timestamp by 1 second
-        // networkAccount.timestamp += ONE_SECOND ( this has issue when a newly joined node updates its config ) 
+        // networkAccount.timestamp += ONE_SECOND ( this has issue when a newly joined node updates its config )
         networkAccount.hash = WrappedEVMAccountFunctions._calculateAccountHash(networkAccount)
         account.stateId = networkAccount.hash
         account.timestamp = networkAccount.timestamp
@@ -7295,26 +8584,68 @@ const shardusSetup = (): void => {
         }
 
         const minVersion = AccountsStorage.cachedNetworkAccount.current.minVersion
-        if (!isEqualOrNewerVersion(minVersion, appJoinData.version)) {
-          /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`validateJoinRequest fail: old version`)
-          return {
-            canStay: false,
-            reason: `canStayOnStandby: standby node version: ${appJoinData.version} < minVersion ${minVersion}`,
+        const latestVersion = AccountsStorage.cachedNetworkAccount.current.latestVersion
+        const appJoinDataVersion = appJoinData.version
+
+        // Min version reasons we can't stay on standby list.
+        const minVersionValidationResult = meetsMinimumVersion(minVersion, appJoinDataVersion)
+        if (minVersionValidationResult !== VersionValidationResult.Success) {
+          switch (minVersionValidationResult) {
+            case VersionValidationResult.ComparisonFailed:
+              return {
+                canStay: false,
+                reason: `canStayOnStandby: Standby node version: ${appJoinDataVersion} failed to meet min version ${minVersion}`,
+              }
+            case VersionValidationResult.ControlVersionParseFailure:
+              return { canStay: false, reason: `canStayOnStandby: Failed to parse minVersion ${minVersion}` }
+            case VersionValidationResult.InvalidControlVersion:
+              return { canStay: false, reason: `canStayOnStandby: Failed to validate minVersion ${minVersion}` }
+            case VersionValidationResult.TestVersionParseFailure:
+              return {
+                canStay: false,
+                reason: `canStayOnStandby: Failed to parse appJoinDataVersion ${appJoinDataVersion}`,
+              }
+            case VersionValidationResult.InvalidTestVersion:
+              return {
+                canStay: false,
+                reason: `canStayOnStandby: Failed to validate appJoinDataVersion ${appJoinDataVersion}`,
+              }
+            default:
+              return {
+                canStay: false,
+                reason: `canStayOnStandby: Unexpected validation result ${minVersionValidationResult} - minVersion: ${minVersion} appJoinDataVersion: ${appJoinDataVersion}`,
+              }
           }
         }
 
-        const latestVersion = AccountsStorage.cachedNetworkAccount.current.latestVersion
-
-        if (
-          latestVersion &&
-          appJoinData.version &&
-          !isEqualOrOlderVersion(latestVersion, appJoinData.version)
-        ) {
-          /* prettier-ignore */ if (ShardeumFlags.VerboseLogs) console.log(`validateJoinRequest fail: version number is newer than latest`)
-          return {
-            canStay: false,
-            reason: `version number is newer than latest. The latest allowed app version is ${latestVersion}. Join request node app version is ${appJoinData.version}`,
-            //fatal: true,
+        // Max version reasons we can't stay on standby list.
+        const latestVersionValidationResult = isWithinMaximumVersion(latestVersion, appJoinDataVersion)
+        if (latestVersionValidationResult !== VersionValidationResult.Success) {
+          switch (latestVersionValidationResult) {
+            case VersionValidationResult.ComparisonFailed:
+              return {
+                canStay: false,
+                reason: `canStayOnStandby: Standby node version: ${appJoinDataVersion} exceeds latestVersion ${latestVersion}`,
+              }
+            case VersionValidationResult.ControlVersionParseFailure:
+              return { canStay: false, reason: `canStayOnStandby: Failed to parse latestVersion ${latestVersion}` }
+            case VersionValidationResult.InvalidControlVersion:
+              return { canStay: false, reason: `canStayOnStandby: Failed to validate latestVersion ${latestVersion}` }
+            case VersionValidationResult.TestVersionParseFailure:
+              return {
+                canStay: false,
+                reason: `canStayOnStandby: Failed to parse appJoinDataVersion ${appJoinDataVersion}`,
+              }
+            case VersionValidationResult.InvalidTestVersion:
+              return {
+                canStay: false,
+                reason: `canStayOnStandby: Failed to validate appJoinDataVersion ${appJoinDataVersion}`,
+              }
+            default:
+              return {
+                canStay: false,
+                reason: `canStayOnStandby: Unexpected validation result ${latestVersionValidationResult} - latestVersion: ${latestVersion} appJoinDataVersion: ${appJoinDataVersion}`,
+              }
           }
         }
       }
@@ -7332,7 +8663,7 @@ const shardusSetup = (): void => {
             return Buffer.from(Utils.safeStringify(obj), 'utf8')
         }
       } catch (e) {
-        /* prettier-ignore */ if (logFlags.error) console.log('binarySerializeObject error:', e)
+        /* prettier-ignore */ if (logFlags.error) console.log('binarySerializeObject error:', e, 'obj: ', obj)
         nestedCountersInstance.countEvent('binarySerializeObject', 'error')
         return Buffer.from(Utils.safeStringify(obj), 'utf8')
       }
@@ -7357,9 +8688,7 @@ const shardusSetup = (): void => {
     getTxSenderAddress(tx) {
       if (isInternalTx(tx) || isDebugTx(tx)) {
         const internalTx = tx as InternalTx
-        if (internalTx.internalTXType === InternalTXType.SetGlobalCodeBytes) {
-          return internalTx.from
-        } else if (internalTx.internalTXType === InternalTXType.InitNetwork) {
+        if (internalTx.internalTXType === InternalTXType.InitNetwork) {
           return internalTx.network
         } else if (internalTx.internalTXType === InternalTXType.ChangeConfig) {
           return internalTx.from
@@ -7369,7 +8698,7 @@ const shardusSetup = (): void => {
           return internalTx.from
         } else if (internalTx.internalTXType === InternalTXType.ApplyNetworkParam) {
           return internalTx.network
-        } else if (internalTx.internalTXType === InternalTXType.SetCertTime) {
+        } else if (isSetCertTimeTx(internalTx)) {
           return internalTx.nominee
         } else if (internalTx.internalTXType === InternalTXType.InitRewardTimes) {
           return internalTx.nominee
@@ -7407,21 +8736,24 @@ const shardusSetup = (): void => {
       }
 
       let getAccountNonceRetries = 3
-      if(ShardeumFlags.debugExtraNonceLookup){
+      if (ShardeumFlags.debugExtraNonceLookup) {
         getAccountNonceRetries = config.server.sharding.nodesPerConsensusGroup
       }
 
       let exceptionCount = 0
 
-      for(let i=0; i<getAccountNonceRetries; i++){
-        try{
-          const account: ShardusTypes.WrappedDataFromQueue = await shardus.getLocalOrRemoteAccount(accountId, {useRICache:false, canThrowException:true})
+      for (let i = 0; i < getAccountNonceRetries; i++) {
+        try {
+          const account: ShardusTypes.WrappedDataFromQueue = await shardus.getLocalOrRemoteAccount(accountId, {
+            useRICache: false,
+            canThrowException: true,
+          })
           if (account != null) {
             const wrappedEVMAccount = account.data as WrappedEVMAccount
             return wrappedEVMAccount.account.nonce
           }
           //if we did not get an exeption we could return null, but seems better to retry
-        }catch(e) {
+        } catch (e) {
           exceptionCount++
           //This has the potential to spam our counters if message has a format string. may have to dial it back
           //or disable after we fix issues
@@ -7429,15 +8761,47 @@ const shardusSetup = (): void => {
         }
       }
 
-      nestedCountersInstance.countEvent('getAccountNonce', `getAccountNonce: out of retries exceptionCount: ${exceptionCount}`)
+      nestedCountersInstance.countEvent(
+        'getAccountNonce',
+        `getAccountNonce: out of retries exceptionCount: ${exceptionCount}`
+      )
 
       return undefined
+    },
+    verifyMultiSigs: (
+      rawPayload: object,
+      sigs: Sign[],
+      allowedPubkeys: { [pubkey: string]: DevSecurityLevel },
+      minSigRequired: number,
+      requiredSecurityLevel: DevSecurityLevel
+    ): boolean => {
+      return verifyMultiSigs(rawPayload, sigs, allowedPubkeys, minSigRequired, requiredSecurityLevel)
+    },
+    isNGT: (tx: OpaqueTransaction): boolean => {
+      const INIT_REWARD_TX = 8
+      const CLAIM_REWARD_TX = 9
+      const NGT_TYPES = [INIT_REWARD_TX, CLAIM_REWARD_TX]
+      return NGT_TYPES.includes(tx?.['internalTXType'])
+    },
+    verifyAppJoinData: (data: unknown): string[] | null => verifyPayload(AJVSchemaEnum.AppJoinData, data),
+    getUniqueAppTags: (tx: ShardusTypes.OpaqueTransaction): { [key: string]: string } | null | undefined => {
+      const txId = generateTxId(tx)
+      return { txId }
+    },
+    async getNetworkAccountFromArchiver(): Promise<WrappedAccount> {
+      try {
+        const networkAccount = await fetchNetworkAccountFromArchiver()
+        return networkAccount
+      } catch (e) {
+        /* prettier-ignore */ if (logFlags.error) console.log('getNetworkAccountFromArchiver error:', e)
+        nestedCountersInstance.countEvent('getNetworkAccountFromArchiver', 'error')
+      }
+      return null
     },
   })
 
   shardus.registerExceptionHandler()
 }
-
 
 //Note, this functionality was disabled 10 months ago.
 //now that we are moving away from TX expiration we would need to be safe if we ever
@@ -7456,49 +8820,17 @@ function periodicMemoryCleanup(): void {
 }
 
 async function fetchNetworkAccountFromArchiver(): Promise<WrappedAccount> {
-  //make a trustless query which will check 3 random archivers and call the endpoint with hash=true
-  let archiverList = getFinalArchiverList()
-  archiverList = getRandom(archiverList, archiverList.length >= 3 ? 3 : archiverList.length)
-  const values: {
-    hash: string
-    archiver: Archiver
-  }[] = []
-  for (const archiver of archiverList) {
-    try {
-      const res = await axios.get<{ networkAccountHash: string }>(
-        `http://${archiver.ip}:${archiver.port}/get-network-account?hash=true`
-      )
-      if (!res.data) {
-        /* prettier-ignore */ nestedCountersInstance.countEvent('network-config-operation', 'failure: did not get network account from archiver private key. Use default configs.')
-        throw new Error(`fetchNetworkAccountFromArchiver() from pk:${archiver.publicKey} returned null`)
-      }
-
-      values.push({
-        hash: res.data.networkAccountHash as string,
-        archiver,
-      })
-    } catch (ex) {
-      //dont let one bad archiver crash us !
-      /* prettier-ignore */ nestedCountersInstance.countEvent('network-config-operation', `error: ${ex?.message}`)
-    }
-  }
-
-  //make sure there was a majority winner for the hash
-  const majorityValue = findMajorityResult(values, (v) => v.hash)
-  if (!majorityValue) {
-    /* prettier-ignore */ nestedCountersInstance.countEvent('network-config-operation', 'failure: no majority found for archivers get-network-account result. Use default configs.')
-    throw new Error(`no majority found for archivers get-network-account result `)
-  }
-
-  const res = await axios.get<{ networkAccount: WrappedAccount }>(
-    `http://${majorityValue.archiver.ip}:${majorityValue.archiver.port}/get-network-account?hash=false`
-  )
-  if (!res.data) {
-    /* prettier-ignore */ nestedCountersInstance.countEvent('network-config-operation', 'failure: did not get network account from archiver private key, returned null. Use default configs.')
-    throw new Error(`get-network-account from archiver pk:${majorityValue.archiver.publicKey} returned null`)
-  }
-
-  return res.data.networkAccount as WrappedAccount
+  const built = buildFetchNetworkAccountFromArchiver({
+    getFinalArchiverList,
+    getRandom,
+    verify,
+    ShardeumFlags,
+    WrappedEVMAccountFunctions,
+    nestedCountersInstance,
+    findMajorityResult,
+    safeStringify,
+  })
+  return await built()
 }
 
 async function updateConfigFromNetworkAccount(inputConfig: Config, account: WrappedAccount): Promise<Config> {
@@ -7530,8 +8862,8 @@ async function updateConfigFromNetworkAccount(inputConfig: Config, account: Wrap
 
 function patchObject(existingObject: Config, changeObj: Partial<WrappedAccount>): void {
   //remove after testing
-  /* prettier-ignore */ if (logFlags.dapp_verbose) console.log(`TESTING existingObject: ${JSON.stringify(existingObject, null, 2)}`)
-  /* prettier-ignore */ if (logFlags.dapp_verbose) console.log(`TESTING changeObj: ${JSON.stringify(changeObj, null, 2)}`)
+  /* prettier-ignore */ if (logFlags.dapp_verbose) console.log(`TESTING existingObject: ${Utils.safeStringify(existingObject)}`)
+  /* prettier-ignore */ if (logFlags.dapp_verbose) console.log(`TESTING changeObj: ${Utils.safeStringify(changeObj)}`)
   for (const changeKey in changeObj) {
     if (changeObj[changeKey] && existingObject.server[changeKey]) {
       const targetObject = existingObject.server[changeKey]
@@ -7586,34 +8918,44 @@ export function shardeumGetTime(): number {
   try {
     // Attempt to get and patch config. Error if unable to get config.
     const networkAccount = await fetchNetworkAccountFromArchiver()
-    console.log('Network Account', networkAccount)
     AccountsStorage.setCachedNetworkAccount(networkAccount.data)
-
+    /* prettier-ignore */ console.log(`Got network account from archiver:\n ${Utils.safeStringify(networkAccount)}`)
     configToLoad = await updateConfigFromNetworkAccount(config, networkAccount)
   } catch (error) {
     configToLoad = config
     /* prettier-ignore */ nestedCountersInstance.countEvent('network-config-operation', 'Error: Use default configs.')
-    console.log(`Error: ${formatErrorMessage(error)} \nUsing default configs`)
+    /* prettier-ignore */ console.log(`Error Using default configs: ${formatErrorMessage(error)} \n`)
+    /* prettier-ignore */ console.log(`using default config:\n ${Utils.safeStringify(configToLoad)}`)
   }
 
   // this code is only excuted when starting or setting up the network***
   // shardus factory for nodes joining later in the network.
   shardus = shardusFactory(configToLoad)
 
+  logEnvSetup()
+
   //@ts-ignore
   logFlags = shardus.getLogFlags()
   //do not need to have log levels for these flags:
+  console.log(`Heap Size Limit: ${getHeapStatistics().heap_size_limit / 1024 / 1024} MB`)
   console.log('Shardus Server Config:')
   /** This is just the ServerConfiguration part of the shardus core configuration*/
   shardusConfig = shardus.config
-  console.log(JSON.stringify(shardusConfig, null, 2))
+  console.log(Utils.safeStringify(shardusConfig))
 
   profilerInstance = shardus.getShardusProfiler()
   configShardusEndpoints()
-  if (isServiceMode())
-    AccountsStorage.setAccount(networkAccount, await AccountsStorage.getAccount(networkAccount))
+  configShardusNetworkTransactions()
+  if (isServiceMode()) AccountsStorage.setAccount(networkAccount, await AccountsStorage.getAccount(networkAccount))
   shardusSetup()
   config.server = shardus.config //possibly set the server config to match the merged one?
+
+  /** Start process for updating tickets (e.g. silver) */
+  TicketManager.updateTicketMapAndScheduleNextUpdate()
+
+  appStartupTimestamp = shardeumGetTime()
+
+  logEnvSetup()
 
   if (ShardeumFlags.GlobalNetworkAccount) {
     // CODE THAT GETS EXECUTED WHEN NODES START
@@ -7631,7 +8973,7 @@ export function shardeumGetTime(): number {
       // THIS CODE IS CALLED ON EVERY NODE ON EVERY CYCLE
       async function networkMaintenance(): Promise<NodeJS.Timeout> {
         /* prettier-ignore */
-        if (logFlags.dapp_verbose) shardus.log('New maintainence cycle has started')
+        if (logFlags.dapp_verbose) shardus.log('New maintenance cycle has started')
         clearOldPenaltyTxs(shardus)
         drift = shardeumGetTime() - expected
 
@@ -7705,11 +9047,7 @@ export function shardeumGetTime(): number {
           await sleep(cycleInterval * 2)
         }
 
-        shardus.registerCacheTopic(
-          'receipt',
-          ShardeumFlags.cacheMaxCycleAge,
-          ShardeumFlags.cacheMaxItemPerTopic
-        )
+        shardus.registerCacheTopic('receipt', ShardeumFlags.cacheMaxCycleAge, ShardeumFlags.cacheMaxItemPerTopic)
 
         return setTimeout(networkMaintenance, cycleInterval)
       })

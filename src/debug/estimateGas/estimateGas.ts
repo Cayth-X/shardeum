@@ -66,8 +66,7 @@ export async function estimateGas(
     const senderWrappedEVMAccount = AccountsStorage.getAccount(senderShardusAddress) as WrappedEVMAccount
     if (senderWrappedEVMAccount) {
       fixDeserializedWrappedEVMAccount(senderWrappedEVMAccount)
-      const predictedContractAddressString =
-        '0x' + predictContractAddress(senderWrappedEVMAccount).toString('hex')
+      const predictedContractAddressString = '0x' + predictContractAddress(senderWrappedEVMAccount).toString('hex')
       const createdAccount: WrappedEVMAccount = await createAccount(predictedContractAddressString)
       AccountsStorage.addCreatedAccount(predictedContractAddressString, createdAccount)
       preRunTxState._transactionState.insertFirstAccountReads(
@@ -82,7 +81,7 @@ export async function estimateGas(
 
   const fakeAccountData = {
     nonce: 0,
-    balance: oneSHM * BigInt(100), // 100 SHM.  This is a temporary account that will never exist.
+    balance: BigInt(0),
   }
   const fakeAccount = Account.fromAccountData(fakeAccountData)
   preRunTxState._transactionState.insertFirstAccountReads(
